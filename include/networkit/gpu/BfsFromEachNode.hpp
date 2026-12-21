@@ -1,7 +1,8 @@
 // networkit-format
-#ifndef NETWORKIT_CENTRALITY_GPU_BFS_FROM_EACH_NODE_HPP_
-#define NETWORKIT_CENTRALITY_GPU_BFS_FROM_EACH_NODE_HPP_
+#ifndef NETWORKIT_GPU_BFS_FROM_EACH_NODE_HPP_
+#define NETWORKIT_GPU_BFS_FROM_EACH_NODE_HPP_
 
+#include <cstdint>
 #include <utility>
 
 #include <networkit/Globals.hpp>
@@ -16,6 +17,7 @@
 namespace NetworKit::GPU {
 
 /**
+ * @ingroup gpu
  * Runs a BFS from each node of @a G along its out-edges, on the device of @a backend, or on the CPU
  * device if it finds no GPU or the graph does not fit, and calls handle(u, result) with the
  * BfsResult of each source u. The searches run one after another; each runs in parallel.
@@ -41,4 +43,4 @@ GPUBackend bfsFromEachNode(const Graph &G, GPUBackend backend, Handle &&handle) 
 
 } // namespace NetworKit::GPU
 
-#endif // NETWORKIT_CENTRALITY_GPU_BFS_FROM_EACH_NODE_HPP_
+#endif // NETWORKIT_GPU_BFS_FROM_EACH_NODE_HPP_

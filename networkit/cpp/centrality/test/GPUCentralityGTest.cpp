@@ -12,12 +12,15 @@
 
 #include <networkit/auxiliary/Random.hpp>
 #include <networkit/auxiliary/Timer.hpp>
+#include <networkit/centrality/ApproxCloseness.hpp>
 #include <networkit/centrality/Closeness.hpp>
+#include <networkit/centrality/GPUApproxCloseness.hpp>
 #include <networkit/centrality/GPUCloseness.hpp>
 #include <networkit/centrality/GPUHarmonicCloseness.hpp>
 #include <networkit/centrality/GPUKatzCentrality.hpp>
 #include <networkit/centrality/HarmonicCloseness.hpp>
 #include <networkit/centrality/KatzCentrality.hpp>
+#include <networkit/components/ConnectedComponents.hpp>
 #include <networkit/generators/ErdosRenyiGenerator.hpp>
 #include <networkit/generators/RmatGenerator.hpp>
 #include <networkit/gpu/GPUBackend.hpp>
@@ -178,6 +181,57 @@ TEST_F(GPUCentralityGTest, testHarmonicClosenessArguments) {
     EXPECT_EQ(single.score(0), 0.);
 }
 
+TEST_F(GPUCentralityGTest, testApproxClosenessMatchesApproxCloseness) {
+    const auto G = connectedGraph(500, false);
+    // With epsilon 0 the estimator does not depend on the order of nodes at the same distance.
+    for (const double epsilon : {0., 0.1}) {
+        for (const auto backend : backends()) {
+            SCOPED_TRACE(GPU::backendName(backend));
+            Aux::Random::setSeed(7, false);
+            ApproxCloseness expected(G, 20, epsilon, true);
+            expected.run();
+            Aux::Random::setSeed(7, false);
+            GPUApproxCloseness actual(G, 20, epsilon, true, ApproxCloseness::OUTBOUND, backend);
+            actual.run();
+            const auto expectedErrors = expected.getSquareErrorEstimates();
+            const auto actualErrors = actual.getSquareErrorEstimates();
+            G.forNodes([&](node u) -> void {
+                EXPECT_NEAR(actual.score(u), expected.score(u), 1e-12 * expected.score(u)) << u;
+                EXPECT_NEAR(actualErrors[u], expectedErrors[u], 1e-9 * (1 + expectedErrors[u]))
+                    << u;
+            });
+            if (backend == GPUBackend::CPU) {
+                EXPECT_EQ(actual.usedBackend(), GPUBackend::CPU);
+            }
+        }
+    }
+}
+
+TEST_F(GPUCentralityGTest, testApproxClosenessFallsBackOnDirectedGraphs) {
+    const auto G = connectedGraph(200, true);
+    Aux::Random::setSeed(7, false);
+    ApproxCloseness expected(G, 10);
+    expected.run();
+    Aux::Random::setSeed(7, false);
+    GPUApproxCloseness actual(G, 10);
+    actual.run();
+    EXPECT_EQ(actual.usedBackend(), GPUBackend::CPU);
+    G.forNodes([&](node u) -> void { EXPECT_DOUBLE_EQ(actual.score(u), expected.score(u)); });
+}
+
+TEST_F(GPUCentralityGTest, testApproxClosenessArguments) {
+    const Graph G(3);
+    EXPECT_THAT([&]() { GPUApproxCloseness(G, 0); },
+                ThrowsMessage<std::invalid_argument>(HasSubstr("at least one sample")));
+    if (!GPU::isBuilt(GPUBackend::CUDA)) {
+        EXPECT_THAT(
+            [&]() {
+                GPUApproxCloseness(G, 1, 0.1, false, ApproxCloseness::OUTBOUND, GPUBackend::CUDA);
+            },
+            ThrowsMessage<std::invalid_argument>(HasSubstr("built without the CUDA")));
+    }
+}
+
 namespace {
 
 // The median of three runs, in milliseconds.
@@ -265,6 +319,36 @@ TEST(GPUCentralityBenchmark, DISABLED_closeness) {
         GPUHarmonicCloseness gpuHarmonic(G);
         report("harmonic", harmonic, harmonicOnCpuDevice, gpuHarmonic,
                [&]() -> GPUBackend { return gpuHarmonic.usedBackend(); });
+    }
+}
+
+// ApproxCloseness on the largest component of RMAT graphs, 64 samples, epsilon 0.1.
+TEST(GPUCentralityBenchmark, DISABLED_approxCloseness) {
+    std::cout << "scale,nodes,edges,backend,cpu_ms,cpu_device_ms,gpu_ms,cpu/gpu,max_error\n";
+    constexpr count samples = 64;
+    for (count scale = 14; scale <= maxScale(20); scale += 2) {
+        Aux::Random::setSeed(42, true);
+        const auto G = ConnectedComponents::extractLargestConnectedComponent(
+            RmatGenerator(scale, 16, 0.57, 0.19, 0.19, 0.05).generate(), true);
+        ApproxCloseness cpu(G, samples);
+        GPUApproxCloseness cpuDevice(G, samples, 0.1, false, ApproxCloseness::OUTBOUND,
+                                     GPUBackend::CPU);
+        GPUApproxCloseness gpu(G, samples);
+        // The same samples for all three.
+        const auto seeded = [](Centrality &algorithm) -> std::function<void()> {
+            return [&algorithm]() -> void {
+                Aux::Random::setSeed(7, true);
+                algorithm.run();
+            };
+        };
+        const double cpuMilliseconds = medianMilliseconds(seeded(cpu));
+        const double cpuDeviceMilliseconds = medianMilliseconds(seeded(cpuDevice));
+        const double gpuMilliseconds = medianMilliseconds(seeded(gpu));
+        std::cout << scale << ',' << G.numberOfNodes() << ',' << G.numberOfEdges() << ','
+                  << GPU::backendName(gpu.usedBackend()) << ',' << cpuMilliseconds << ','
+                  << cpuDeviceMilliseconds << ',' << gpuMilliseconds << ','
+                  << cpuMilliseconds / gpuMilliseconds << ',' << maxRelativeError(G, cpu, gpu)
+                  << std::endl;
     }
 }
 

@@ -12,6 +12,8 @@ networkit_add_module(distance
     Eccentricity.cpp
     EffectiveDiameter.cpp
     EffectiveDiameterApproximation.cpp
+    GPUEffectiveDiameter.cpp
+    GPUNeighborhoodFunction.cpp
     GraphDistance.cpp
     HopPlotApproximation.cpp
     IncompleteDijkstra.cpp
@@ -28,7 +30,7 @@ networkit_add_module(distance
     )
 
 networkit_module_link_modules(distance
-        algebraic auxiliary components graph structures)
+        algebraic auxiliary components gpu graph structures)
 
 networkit_add_module(dyn_distance
     DynAPSP.cpp

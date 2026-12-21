@@ -60,6 +60,20 @@ public:
      */
     std::vector<double> getSquareErrorEstimates();
 
+protected:
+    // divided by two s.t. infDist + infDist produces no overflow
+    const edgeweight infDist = std::floor(std::numeric_limits<edgeweight>::max() / 2.0);
+
+    /**
+     * Orders the nodes of G in increasing distance from @a pivot. The distances from @a pivot are
+     * stored in @a pivotDist
+     * @param pivot
+     * @param order[out]
+     * @param pivotDist[out]
+     */
+    virtual void orderNodesByIncreasingDistance(node pivot, std::vector<node> &order,
+                                                std::vector<edgeweight> &pivotDist);
+
 private:
     count nSamples;
     double epsilon;
@@ -90,9 +104,6 @@ private:
 
     std::vector<double> SQErrEst;
 
-    // divided by two s.t. infDist + infDist produces no overflow
-    const edgeweight infDist = std::floor(std::numeric_limits<edgeweight>::max() / 2.0);
-
     ClosenessType type = ApproxCloseness::ClosenessType::OUTBOUND;
 
     void estimateClosenessForUndirectedGraph();
@@ -119,16 +130,6 @@ private:
      */
     void runOnPivot(index i, const std::vector<node> &pivot, const std::vector<edgeweight> &delta,
                     const std::vector<node> &samples);
-
-    /**
-     * Orders the nodes of G in increasing distance from @a pivot. The distances from @a pivot are
-     * stored in @a pivotDist
-     * @param pivot
-     * @param order[out]
-     * @param pivotDist[out]
-     */
-    void orderNodesByIncreasingDistance(node pivot, std::vector<node> &order,
-                                        std::vector<edgeweight> &pivotDist);
 };
 
 } /* namespace NetworKit */

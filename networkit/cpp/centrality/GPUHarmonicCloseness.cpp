@@ -3,9 +3,8 @@
 #include <string>
 
 #include <networkit/centrality/GPUHarmonicCloseness.hpp>
+#include <networkit/gpu/BfsFromEachNode.hpp>
 #include <networkit/gpu/Device.hpp>
-
-#include "gpu/BfsFromEachNode.hpp"
 
 namespace NetworKit {
 

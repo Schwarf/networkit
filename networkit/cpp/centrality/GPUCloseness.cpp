@@ -5,9 +5,8 @@
 #include <networkit/centrality/GPUCloseness.hpp>
 #include <networkit/components/ConnectedComponents.hpp>
 #include <networkit/components/StronglyConnectedComponents.hpp>
+#include <networkit/gpu/BfsFromEachNode.hpp>
 #include <networkit/gpu/Device.hpp>
-
-#include "gpu/BfsFromEachNode.hpp"
 
 namespace NetworKit {
 

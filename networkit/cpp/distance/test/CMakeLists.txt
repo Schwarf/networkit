@@ -4,6 +4,8 @@ networkit_add_test(distance CommuteTimeDistanceGTest
     centrality graph io numerics)
 networkit_add_test(distance DistanceGTest
     dyn_distance generators io)
+networkit_add_test(distance GPUDistanceGTest
+    auxiliary components generators graph)
 networkit_add_test(distance GraphDistanceGTest
     io)
 networkit_add_test(distance BFSGTest
