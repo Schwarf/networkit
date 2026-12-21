@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include <networkit/Globals.hpp>
 #include <networkit/gpu/GPUBackend.hpp>
@@ -55,6 +56,9 @@ inline constexpr uint32_t unreachable = std::numeric_limits<uint32_t>::max();
 struct BfsResult {
     count reached = 0; ///< The number of nodes reached, including the source.
     count depth = 0;   ///< The largest distance of a reached node.
+    /// The number of nodes at each distance from 0 to depth; the first is the source. Algorithms
+    /// such as closeness need only these sums, not the distances.
+    std::vector<count> nodesAtDistance;
 };
 
 /**
@@ -80,6 +84,17 @@ public:
      * @throws std::invalid_argument if NetworKit is built without @a backend.
      */
     static std::shared_ptr<Device> open(GPUBackend backend);
+
+    /**
+     * Opens the device of the given backend if it finds a GPU with @a bytes bytes of free memory,
+     * and the CPU device otherwise, so that an algorithm runs whether or not there is a GPU.
+     *
+     * @param[in] backend The backend, as for open().
+     * @param[in] bytes The memory the algorithm needs on the device.
+     * @return The device, never nullptr.
+     * @throws std::invalid_argument if NetworKit is built without @a backend.
+     */
+    static std::shared_ptr<Device> openWithFallback(GPUBackend backend, count bytes);
 
     Device() = default;
     Device(const Device &) = delete;

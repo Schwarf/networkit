@@ -4,6 +4,8 @@ networkit_add_test(centrality CentralityGTest
     auxiliary generators io numerics structures)
 networkit_add_test(centrality DynBetweennessGTest
     auxiliary generators graph io)
+networkit_add_test(centrality GPUCentralityGTest
+    auxiliary components generators graph)
 networkit_add_test(centrality GPUPageRankGTest
     auxiliary generators graph)
 networkit_add_test(centrality SpanningEdgeCentralityGTest

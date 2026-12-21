@@ -263,11 +263,13 @@ TYPED_TEST(GPUOperationsGTest, testBfsUndirected) {
         EXPECT_THAT(distances, ElementsAre(1, 0, 1, 2, unreached));
         EXPECT_EQ(result.reached, 4);
         EXPECT_EQ(result.depth, 2);
+        EXPECT_THAT(result.nodesAtDistance, ElementsAre(1, 2, 1));
 
         const auto [alone, aloneResult] = bfs(graph, 4);
         EXPECT_THAT(alone, ElementsAre(unreached, unreached, unreached, unreached, 0));
         EXPECT_EQ(aloneResult.reached, 1);
         EXPECT_EQ(aloneResult.depth, 0);
+        EXPECT_THAT(aloneResult.nodesAtDistance, ElementsAre(1));
     }
 }
 
@@ -388,6 +390,24 @@ TEST_F(GPUGTest, testOpenCuda) {
         GPU::DeviceBuffer<double>(GPU::Device::open(GPUBackend::CPU), std::vector<double>{1.});
     EXPECT_THAT([&]() { GPU::axpy(1., onCuda, onCpu); },
                 ThrowsMessage<std::invalid_argument>(HasSubstr("different devices")));
+}
+
+TEST_F(GPUGTest, testOpenWithFallback) {
+    const auto cpu = GPU::Device::open(GPUBackend::CPU);
+    EXPECT_EQ(GPU::Device::openWithFallback(GPUBackend::CPU, 1), cpu);
+    // No GPU has this much memory, so every backend falls back to the CPU device.
+    for (const auto backend : {GPUBackend::AUTO, GPUBackend::CUDA}) {
+        if (GPU::isBuilt(backend)) {
+            EXPECT_EQ(GPU::Device::openWithFallback(backend, count{1} << 62), cpu);
+        } else {
+            EXPECT_THAT([&]() { GPU::Device::openWithFallback(backend, 1); },
+                        ThrowsMessage<std::invalid_argument>(HasSubstr("built without the")));
+        }
+    }
+    if (const auto cuda =
+            GPU::isBuilt(GPUBackend::CUDA) ? GPU::Device::open(GPUBackend::CUDA) : nullptr) {
+        EXPECT_EQ(GPU::Device::openWithFallback(GPUBackend::AUTO, 1), cuda);
+    }
 }
 
 TEST_F(GPUGTest, testBuffer) {

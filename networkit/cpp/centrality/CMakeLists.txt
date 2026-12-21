@@ -25,6 +25,9 @@ networkit_add_module(centrality
     EstimateBetweenness.cpp
     ForestCentrality.cpp
     GedWalk.cpp
+    GPUCloseness.cpp
+    GPUHarmonicCloseness.cpp
+    GPUKatzCentrality.cpp
     GPUPageRank.cpp
     GroupCloseness.cpp
     GroupClosenessLocalSearch.cpp

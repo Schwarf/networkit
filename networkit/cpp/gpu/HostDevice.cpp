@@ -186,7 +186,7 @@ public:
         }
         distance[source] = 0;
 
-        BfsResult result{1, 0};
+        BfsResult result{1, 0, {1}};
         std::vector<uint32_t> frontier{source};
         std::vector<uint32_t> nextFrontier;
         for (uint32_t level = 1;; ++level) {
@@ -216,6 +216,7 @@ public:
             }
             result.reached += nextFrontier.size();
             result.depth = level;
+            result.nodesAtDistance.push_back(nextFrontier.size());
             frontier.swap(nextFrontier);
         }
     }

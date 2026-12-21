@@ -67,4 +67,19 @@ std::shared_ptr<Device> Device::open(GPUBackend backend) {
     throw std::invalid_argument("Unknown GPU backend");
 }
 
+std::shared_ptr<Device> Device::openWithFallback(GPUBackend backend, count bytes) {
+    if (!isBuilt(backend)) {
+        throw std::invalid_argument("NetworKit is built without the " + backendName(backend)
+                                    + " backend");
+    }
+    // Metal has no Device yet, see the description of the backend.
+    if (backend != GPUBackend::METAL) {
+        auto device = open(backend);
+        if (device && device->freeMemory() >= bytes) {
+            return device;
+        }
+    }
+    return openHostDevice();
+}
+
 } // namespace NetworKit::GPU

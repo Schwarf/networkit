@@ -151,7 +151,7 @@ public:
                   DeviceSpan<uint32_t> distances) override {
         reserveFrontiers(rows);
         CudaKernels::bfsStart(data(distances), rows, source, frontier);
-        BfsResult result{1, 0};
+        BfsResult result{1, 0, {1}};
         uint64_t frontierSize = 1;
         for (uint32_t level = 1;; ++level) {
             check(cudaMemsetAsync(nextFrontierSize, 0, sizeof(uint32_t)), "cudaMemsetAsync");
@@ -164,6 +164,7 @@ public:
             }
             result.reached += reached;
             result.depth = level;
+            result.nodesAtDistance.push_back(reached);
             frontierSize = reached;
             std::swap(frontier, nextFrontier);
         }
