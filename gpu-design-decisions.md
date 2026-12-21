@@ -21,6 +21,9 @@ The central findings so far:
 3. Where the parallelism comes from matters more than the device. Algorithms that run many small
    searches (Closeness, Harmonic) need the searches batched on the GPU; one search at a time leaves
    the GPU idle and loses to NetworKit's CPU code, which runs one search per thread.
+4. Measure against the best CPU code. Three of the existing CPU classes (EffectiveDiameter,
+   HarmonicCloseness, ApproxCloseness) are slow enough that a GPU port looks good against them,
+   while a straightforward parallel CPU rewrite beats the GPU port (2.6).
 
 ## 2. Commits
 
@@ -229,6 +232,68 @@ harmonic scores to 1e-15–6e-13.
   per node, 32–64 sources per word), so that each launch does 32–64x more work for the same
   synchronization. This is the next operation to build for all many-source algorithms.
 
+### 2.6 `19f545474` — Add GPUApproxCloseness, GPUNeighborhoodFunction and GPUEffectiveDiameter
+
+15 files, +712 / −21. The three algorithms that section 4 listed as "close": each needs only the
+BFS operation and `nodesAtDistance`.
+
+- **`GPUApproxCloseness`** (hybrid port): `ApproxCloseness::orderNodesByIncreasingDistance` became
+  a protected virtual; the GPU class overrides only this traversal with `GPU::bfs`, downloads the
+  distances and sorts the reached nodes by distance with a counting sort over `nodesAtDistance`.
+  The estimator of Cohen et al. stays unchanged on the CPU. Undirected unweighted graphs only;
+  directed (pruned searches with shared state) and weighted graphs run `ApproxCloseness`. The
+  scores match `ApproxCloseness` exactly in the tests and benchmarks, also with epsilon = 0.1,
+  although nodes at the same distance may be visited in another order.
+- **`GPUNeighborhoodFunction`** and **`GPUEffectiveDiameter`**: one BFS per node through
+  `bfsFromEachNode`; both results follow from `nodesAtDistance` (the number of pairs per distance;
+  the smallest h at which a node reaches `ceil(ratio * n)` nodes). Same restrictions as the CPU
+  classes (undirected, connected), checked with `std::invalid_argument`. Both match the CPU classes
+  exactly.
+- `bfsFromEachNode` moved from `centrality` to the public `gpu` module
+  (`include/networkit/gpu/BfsFromEachNode.hpp`); the `distance` module now links `gpu`.
+- Benchmarks: `GPUCentralityBenchmark.DISABLED_approxCloseness` and
+  `GPUDistanceBenchmark.DISABLED_allSources`. The second includes a fair CPU baseline for the
+  effective diameter: one sequential BFS per node, in parallel over nodes (`effectiveDiameterByBfs`
+  in `GPUDistanceGTest.cpp`, tested equal to `EffectiveDiameter`).
+
+**ApproxCloseness** (largest component of RMAT graphs, 64 samples, epsilon 0.1, median of 3,
+transfers included; "CPU device" is `GPUApproxCloseness` on `GPUBackend::CPU`):
+
+| Nodes (LCC) | `ApproxCloseness` | CPU device | CUDA | `ApproxCloseness` / CUDA | CPU device / CUDA |
+|---|---:|---:|---:|---:|---:|
+| 13,028 (2^14) | 93 ms | 32 ms | 29 ms | 3.2x | 1.1x |
+| 47,966 (2^16) | 394 ms | 114 ms | 90 ms | 4.4x | 1.3x |
+| 177,555 (2^18) | 2.43 s | 514 ms | 337 ms | 7.2x | 1.5x |
+| 655,471 (2^20) | 12.2 s | 2.60 s | 1.64 s | 7.4x | 1.6x |
+
+- `ApproxCloseness` runs its k searches one after another. Running them in parallel — which is
+  what the CPU device does — already gives 2.9–4.7x; the GPU adds only 1.1–1.6x on top.
+- At 2^20 the GPU spends ~26 ms per sample, while a BFS of this size takes ~3–5 ms on the device
+  (2.4): most of the time is the download of the distances, the counting sort and the sequential
+  estimator on the host (Amdahl; estimated, not profiled).
+
+**NeighborhoodFunction and EffectiveDiameter** (largest component of RMAT graphs, one run each,
+transfers included; "parallel BFS" is the fair CPU baseline described above):
+
+| Nodes (LCC) | `NeighborhoodFunction` | `EffectiveDiameter` | Parallel BFS (eff. diam.) | CPU device | CUDA |
+|---|---:|---:|---:|---:|---:|
+| 934 (2^10) | 6.5 ms | 114 ms | 3.0 ms | 59 ms | 66 ms¹ |
+| 3,533 (2^12) | 66 ms | 1.94 s | 41 ms | 373 ms | 367 ms |
+| 13,028 (2^14) | 0.87 s | — (n² bits) | 0.63 s | 3.3 s | 2.4 s |
+| 47,966 (2^16) | 13.3 s | — | 10.3 s | 38.8 s | 22.4 s |
+
+¹ The effective diameter run; the neighborhood run at 2^10 took 195 ms because it was the first
+CUDA call of the process (context creation). CPU device and CUDA times are about the same for both
+algorithms, since both are one BFS per node.
+
+- **NeighborhoodFunction:** `NeighborhoodFunction` already runs one BFS per thread; the GPU loses
+  (0.03–0.60x), exactly as `GPUCloseness` against `Closeness` (2.5).
+- **EffectiveDiameter:** the GPU is 1.7–5.3x faster than `EffectiveDiameter`, whose n×n bitsets
+  take O(n²) memory and O(h·m·n) time (it cannot run past ~2^12 nodes). But the parallel BFS on the
+  CPU computes the same value 39–47x faster than `EffectiveDiameter` and 2–22x faster than the GPU.
+- Same pattern as 2.5: the many-source algorithms only win on the GPU against weak CPU code. With
+  one search per launch they need multi-source BFS (D10) to beat a parallel CPU BFS.
+
 ## 3. Decisions
 
 Each decision: what, why, alternatives, consequences. "Open" marks decisions to revisit.
@@ -372,6 +437,15 @@ Each decision: what, why, alternatives, consequences. "Open" marks decisions to 
   graphs instead of silently falling back.
 - **Why:** a weighted version needs SSSP (delta-stepping), a different operation.
 
+### D17 — Hybrid ports: override only the traversal
+
+- **What:** `GPUApproxCloseness` derives from `ApproxCloseness` and overrides one protected virtual
+  (the search from a sample); the estimator stays CPU code.
+- **Why:** the estimator is sequential and branchy, a poor fit for the operations; the searches
+  are the part that is O(m) per sample. The port is ~100 lines and matches the CPU class exactly.
+- **Consequences:** touches the CPU class (one method becomes protected virtual); the speedup is
+  capped by the CPU part (Amdahl, 2.6); a download of n distances per search.
+
 ## 4. Operations and the algorithms they enable
 
 | Operation | Status | Algorithms |
@@ -380,7 +454,9 @@ Each decision: what, why, alternatives, consequences. "Open" marks decisions to 
 | SpMV | done (CUDA, CPU) | PageRank (ported), Katz (ported), Eigenvector, CG on the Laplacian → ForestCentrality, ApproxElectricalCloseness, SpanningEdge |
 | Frontier BFS | done (CUDA, CPU) | Closeness (ported), Harmonic (ported), Diameter, Eccentricity, Betweenness (needs path counts) |
 | Sum of distances | not needed: `BfsResult::nodesAtDistance` (D15) | Closeness, Harmonic |
-| Multi-source BFS | missing, next | Closeness and Harmonic faster than on the CPU, Betweenness, Diameter |
+| Frontier BFS, hybrid | done | ApproxCloseness (ported, D17) |
+| `nodesAtDistance` only | done | NeighborhoodFunction (ported), EffectiveDiameter (ported) |
+| Multi-source BFS | missing, next | Closeness, Harmonic, NeighborhoodFunction, EffectiveDiameter faster than on the CPU; Betweenness, Diameter |
 | SSSP (delta-stepping) | missing | weighted Closeness, Harmonic, Betweenness |
 | Set intersection | missing | Triangle counting, local clustering, triangle-based scores |
 | Random numbers | missing | Kadabra, Node2Vec |
@@ -401,7 +477,9 @@ Each decision: what, why, alternatives, consequences. "Open" marks decisions to 
 7. **The CPU device as a CPU backend** (D4, D14): verify the per-iteration leads (2.5x PageRank,
    1.6x Katz) and remove the host-to-host copy.
 8. **Baselines:** compare against the best CPU code. `HarmonicCloseness` is 8–18x slower than
-   `Closeness` for the same work, which makes any GPU look good (2.5).
+   `Closeness` for the same work (2.5), `EffectiveDiameter` 39–47x slower than a parallel BFS, and
+   `ApproxCloseness` 2.9–4.7x slower than with parallel searches (2.6); each makes any GPU look
+   good. Fixing these CPU classes may be worth more than their GPU ports.
 9. **Graph reuse:** Katz shows that a GPU algorithm with few iterations is dominated by the
    conversion; an API that lets several algorithms share one `GPUGraph` (open question 3) would turn
    1.2x into ~4.7x.
@@ -411,6 +489,8 @@ Each decision: what, why, alternatives, consequences. "Open" marks decisions to 
 - One machine: RTX 3060 (12 GB), 16 OpenMP threads, CUDA 12.8, GCC 11, Release build.
 - PageRank and Katz: median of 3 runs; BFS: mean of 10 searches; Closeness and Harmonic: one run.
   No variance reported.
+- ApproxCloseness, NeighborhoodFunction and EffectiveDiameter on the largest connected component of
+  the RMAT graphs (compacted), since the CPU classes require connected graphs.
 - PageRank, Katz and Closeness on RMAT graphs (`RmatGenerator(scale, 16, 0.57, 0.19, 0.19, 0.05)`,
   seed 42), BFS on uniform random graphs — conversion times of 2.4 are not comparable to the
   others.
