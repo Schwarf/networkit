@@ -1,7 +1,4 @@
 set(NETWORKIT_CENTRALITY_GPU_SOURCES "")
-if(NETWORKIT_WITH_CUDA)
-    list(APPEND NETWORKIT_CENTRALITY_GPU_SOURCES gpu/CudaPageRank.cpp)
-endif()
 if(NETWORKIT_WITH_METAL)
     list(APPEND NETWORKIT_CENTRALITY_GPU_SOURCES gpu/MetalPageRank.cpp)
 endif()
@@ -60,6 +57,7 @@ networkit_module_link_modules(centrality
         distance
         dyn_distance
         dynamics
+        gpu
         graph
         linkprediction
         reachability
@@ -68,20 +66,9 @@ networkit_module_link_modules(centrality
 
 add_subdirectory(test)
 
-# GPUPageRank.cpp calls only the backends that are built.
+# GPUPageRank.cpp runs Metal through its own kernel, until Metal has a GPU::Device.
 set(NETWORKIT_GPU_DEFINITIONS "")
 set(NETWORKIT_GPU_LIBRARIES "")
-
-if(NETWORKIT_WITH_CUDA)
-    list(APPEND NETWORKIT_GPU_DEFINITIONS NETWORKIT_WITH_CUDA)
-    # nvcc compiles the kernels on their own, without the flags meant for the C++ compiler.
-    add_library(networkit_centrality_cuda STATIC gpu/CudaPageRankKernels.cu)
-    set_target_properties(networkit_centrality_cuda PROPERTIES
-        POSITION_INDEPENDENT_CODE ON
-        CUDA_RUNTIME_LIBRARY Shared)
-    target_link_libraries(networkit_centrality_cuda PUBLIC CUDA::cudart)
-    list(APPEND NETWORKIT_GPU_LIBRARIES networkit_centrality_cuda)
-endif()
 
 if(NETWORKIT_WITH_METAL)
     list(APPEND NETWORKIT_GPU_DEFINITIONS NETWORKIT_WITH_METAL)

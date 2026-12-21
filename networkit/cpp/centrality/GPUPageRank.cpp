@@ -1,14 +1,22 @@
 // networkit-format
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <networkit/auxiliary/Log.hpp>
+#include <networkit/auxiliary/SignalHandling.hpp>
 #include <networkit/centrality/GPUPageRank.hpp>
 #include <networkit/centrality/PageRank.hpp>
+#include <networkit/gpu/Device.hpp>
+#include <networkit/gpu/DeviceBuffer.hpp>
+#include <networkit/gpu/GPUGraph.hpp>
+#include <networkit/gpu/Operations.hpp>
 
 #include "gpu/PageRankBackends.hpp"
 #include "gpu/PageRankMatrix.hpp"
@@ -17,28 +25,89 @@ namespace NetworKit {
 
 namespace {
 
-// The build defines NETWORKIT_WITH_CUDA and NETWORKIT_WITH_METAL for this file only.
-std::optional<GPU::PageRankRun> runBackend(GPUBackend backend, [[maybe_unused]] const Graph &G,
-                                           [[maybe_unused]] const std::vector<uint32_t> &rows,
-                                           [[maybe_unused]] double damp,
-                                           [[maybe_unused]] double tol,
-                                           [[maybe_unused]] count maxIterations) {
-    switch (backend) {
-    case GPUBackend::CUDA:
-#ifdef NETWORKIT_WITH_CUDA
-        return GPU::cudaPageRank(G, rows, damp, tol, maxIterations);
-#else
-        return std::nullopt;
-#endif
-    case GPUBackend::METAL:
-#ifdef NETWORKIT_WITH_METAL
-        return GPU::metalPageRank(G, rows, damp, tol, maxIterations);
-#else
-        return std::nullopt;
-#endif
-    default:
+struct DeviceRun {
+    // Indexed by node id.
+    std::vector<double> scores;
+    count iterations = 0;
+    GPUBackend backend = GPUBackend::CPU;
+};
+
+// The buffers of the iteration besides the graph: the scores before and after an iteration, the
+// reciprocal out-degrees, and the scores divided by the out-degrees.
+constexpr count vectorsPerNode = 4;
+
+// PageRank on any GPU::Device: an algorithm written with the operations of the gpu module only.
+// Returns nothing if the graph does not fit in the memory of the device.
+template <class Scalar>
+std::optional<DeviceRun> runOnDevice(const Graph &G, const std::shared_ptr<GPU::Device> &device,
+                                     double damp, double tol, count maxIterations) {
+    const count n = G.numberOfNodes();
+    if (GPU::GPUGraph<Scalar>::bytesNeeded(G) + vectorsPerNode * n * sizeof(Scalar)
+        > device->freeMemory()) {
         return std::nullopt;
     }
+
+    Aux::SignalHandler handler;
+    INFO("GPUPageRank: running on ", GPU::backendName(device->backend()), ", device ",
+         device->name());
+    const GPU::GPUGraph<Scalar> graph(G, device);
+
+    GPU::DeviceBuffer<Scalar> inverseDegrees(device, n);
+    GPU::reciprocal(graph.weightedOutDegrees(), inverseDegrees);
+    GPU::DeviceBuffer<Scalar> scores(device, n);
+    GPU::fill(scores, static_cast<Scalar>(1. / static_cast<double>(n)));
+    GPU::DeviceBuffer<Scalar> nextScores(device, n);
+    GPU::DeviceBuffer<Scalar> scaledScores(device, n);
+
+    const auto teleport = static_cast<Scalar>((1. - damp) / static_cast<double>(n));
+    count iterations = 0;
+    bool isConverged = false;
+    do {
+        handler.assureRunning();
+        // nextScores = damp * A * (scores / outDegrees) + teleport
+        GPU::multiply(scores, inverseDegrees, scaledScores);
+        GPU::spmv(graph.inEdges(), scaledScores, nextScores);
+        GPU::affine(nextScores, static_cast<Scalar>(damp), teleport);
+
+        const double change = std::sqrt(GPU::squaredDistance(scores, nextScores));
+        std::swap(scores, nextScores);
+        ++iterations;
+        isConverged = iterations >= maxIterations || change <= tol;
+    } while (!isConverged);
+
+    return DeviceRun{graph.toNodeValues(scores), iterations, device->backend()};
+}
+
+std::optional<DeviceRun> runOnBackend(GPUBackend backend, const Graph &G, double damp, double tol,
+                                      count maxIterations) {
+#ifdef NETWORKIT_WITH_METAL
+    if (backend == GPUBackend::METAL || backend == GPUBackend::AUTO) {
+        const auto rows = GPU::matrixRows(G);
+        auto run = GPU::metalPageRank(G, rows, damp, tol, maxIterations);
+        if (run) {
+            DeviceRun result{std::vector<double>(G.upperNodeIdBound(), 0.), run->iterations,
+                             GPUBackend::METAL};
+            G.forNodes([&](node u) -> void { result.scores[u] = run->scores[rows[u]]; });
+            return result;
+        }
+        if (backend == GPUBackend::METAL) {
+            return std::nullopt;
+        }
+    }
+#endif
+    if (backend == GPUBackend::METAL) {
+        return std::nullopt;
+    }
+
+    const auto device = GPU::Device::open(backend);
+    if (!device) {
+        return std::nullopt;
+    }
+    // Metal will need float here, once it has a GPU::Device.
+    if (!device->supportsDouble()) {
+        return runOnDevice<float>(G, device, damp, tol, maxIterations);
+    }
+    return runOnDevice<double>(G, device, damp, tol, maxIterations);
 }
 
 } // namespace
@@ -51,22 +120,7 @@ GPUPageRank::GPUPageRank(const Graph &G, double damp, double tol, GPUBackend bac
 }
 
 bool GPUPageRank::isBuilt(GPUBackend backend) {
-    switch (backend) {
-    case GPUBackend::CUDA:
-#ifdef NETWORKIT_WITH_CUDA
-        return true;
-#else
-        return false;
-#endif
-    case GPUBackend::METAL:
-#ifdef NETWORKIT_WITH_METAL
-        return true;
-#else
-        return false;
-#endif
-    default:
-        return true;
-    }
+    return GPU::isBuilt(backend);
 }
 
 void GPUPageRank::run() {
@@ -82,20 +136,10 @@ void GPUPageRank::run() {
         return;
     }
 
-    // The backends index rows and columns with 32 bits.
-    std::optional<GPU::PageRankRun> result;
-    std::vector<uint32_t> rows;
+    // The devices number the nodes with 32 bits.
+    std::optional<DeviceRun> result;
     if (backend != GPUBackend::CPU && n < std::numeric_limits<uint32_t>::max()) {
-        rows = GPU::matrixRows(G);
-        for (const auto candidate : {GPUBackend::CUDA, GPUBackend::METAL}) {
-            if ((backend == GPUBackend::AUTO || backend == candidate) && isBuilt(candidate)) {
-                result = runBackend(candidate, G, rows, damp, tol, maxIterations);
-                if (result) {
-                    used = candidate;
-                    break;
-                }
-            }
-        }
+        result = runOnBackend(backend, G, damp, tol, maxIterations);
     }
 
     if (!result) {
@@ -108,8 +152,9 @@ void GPUPageRank::run() {
         return;
     }
 
+    used = result->backend;
     iterations = result->iterations;
-    G.parallelForNodes([&](node u) -> void { scoreData[u] = result->scores[rows[u]]; });
+    scoreData = std::move(result->scores);
 
     // Without sink handling, the scores of a directed graph do not sum to 1.
     if (G.isDirected()) {

@@ -5,19 +5,9 @@
 #include <limits>
 
 #include <networkit/centrality/Centrality.hpp>
+#include <networkit/gpu/GPUBackend.hpp>
 
 namespace NetworKit {
-
-enum class GPUBackend {
-    // The first backend that finds a GPU, in the order CUDA, Metal, then the CPU.
-    AUTO,
-    // NVIDIA GPUs, in double precision. Needs NETWORKIT_WITH_CUDA=ON.
-    CUDA,
-    // Apple GPUs, in single precision. Needs NETWORKIT_WITH_METAL=ON, on macOS only.
-    METAL,
-    // PageRank, on the CPU.
-    CPU
-};
 
 /**
  * @ingroup centrality

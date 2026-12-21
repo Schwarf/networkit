@@ -1,0 +1,181 @@
+// networkit-format
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <new>
+#include <omp.h>
+#include <string>
+
+#include <networkit/Globals.hpp>
+#include <networkit/gpu/Device.hpp>
+
+#include "Backends.hpp"
+#include "DeviceImpl.hpp"
+
+namespace NetworKit::GPU {
+
+namespace {
+
+// The alignment of an AVX-512 register, so that vector loads do not straddle cache lines.
+constexpr std::align_val_t hostAlignment{64};
+
+template <class T>
+T *data(DeviceSpan<T> x) {
+    return static_cast<T *>(x.handle);
+}
+
+template <class T>
+const T *data(DeviceSpan<const T> x) {
+    return static_cast<const T *>(x.handle);
+}
+
+// Runs the operations on the CPU, in parallel with OpenMP. Its memory is host memory.
+class HostDevice final : public DeviceImpl<HostDevice> {
+public:
+    GPUBackend backend() const override { return GPUBackend::CPU; }
+
+    std::string name() const override {
+        return "CPU, " + std::to_string(omp_get_max_threads()) + " threads";
+    }
+
+    bool supportsDouble() const override { return true; }
+
+    // The memory of the host is not tracked: allocate throws when it runs out.
+    count freeMemory() const override { return std::numeric_limits<count>::max(); }
+
+    void *allocate(count bytes) override {
+        if (bytes == 0) {
+            return nullptr;
+        }
+        return ::operator new(bytes, hostAlignment);
+    }
+
+    void release(void *memory) noexcept override {
+        if (memory != nullptr) {
+            ::operator delete(memory, hostAlignment);
+        }
+    }
+
+    void copyToDevice(void *memory, const void *host, count bytes) override {
+        std::memcpy(memory, host, bytes);
+    }
+
+    void copyToHost(void *host, const void *memory, count bytes) override {
+        std::memcpy(host, memory, bytes);
+    }
+
+    template <class Scalar>
+    void fillImpl(DeviceSpan<Scalar> x, Scalar value) {
+        auto *xs = data(x);
+#pragma omp parallel for
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            xs[i] = value;
+        }
+    }
+
+    template <class Scalar>
+    void affineImpl(DeviceSpan<Scalar> x, Scalar a, Scalar b) {
+        auto *xs = data(x);
+#pragma omp parallel for
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            xs[i] = a * xs[i] + b;
+        }
+    }
+
+    template <class Scalar>
+    void axpyImpl(Scalar a, DeviceSpan<const Scalar> x, DeviceSpan<Scalar> y) {
+        const auto *xs = data(x);
+        auto *ys = data(y);
+#pragma omp parallel for
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            ys[i] += a * xs[i];
+        }
+    }
+
+    template <class Scalar>
+    void multiplyImpl(DeviceSpan<const Scalar> x, DeviceSpan<const Scalar> y,
+                      DeviceSpan<Scalar> z) {
+        const auto *xs = data(x);
+        const auto *ys = data(y);
+        auto *zs = data(z);
+#pragma omp parallel for
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            zs[i] = xs[i] * ys[i];
+        }
+    }
+
+    template <class Scalar>
+    void reciprocalImpl(DeviceSpan<const Scalar> x, DeviceSpan<Scalar> y) {
+        const auto *xs = data(x);
+        auto *ys = data(y);
+#pragma omp parallel for
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            ys[i] = xs[i] == Scalar{0} ? Scalar{0} : Scalar{1} / xs[i];
+        }
+    }
+
+    template <class Scalar>
+    void spmvImpl(const DeviceCsr<Scalar> &matrix, DeviceSpan<const Scalar> x,
+                  DeviceSpan<Scalar> y) {
+        const auto *rowBegins = data(matrix.rowBegins);
+        const auto *columns = data(matrix.columns);
+        const auto *values = data(matrix.values);
+        const bool unweighted = matrix.values.size == 0;
+        const auto *xs = data(x);
+        auto *ys = data(y);
+#pragma omp parallel for schedule(guided)
+        for (omp_index row = 0; row < static_cast<omp_index>(matrix.rows); ++row) {
+            Scalar result{0};
+            for (auto entry = rowBegins[row]; entry < rowBegins[row + 1]; ++entry) {
+                result += (unweighted ? Scalar{1} : values[entry]) * xs[columns[entry]];
+            }
+            ys[row] = result;
+        }
+    }
+
+    template <class Scalar>
+    double sumImpl(DeviceSpan<const Scalar> x) {
+        const auto *xs = data(x);
+        double result = 0.;
+#pragma omp parallel for reduction(+ : result)
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            result += static_cast<double>(xs[i]);
+        }
+        return result;
+    }
+
+    template <class Scalar>
+    double dotImpl(DeviceSpan<const Scalar> x, DeviceSpan<const Scalar> y) {
+        const auto *xs = data(x);
+        const auto *ys = data(y);
+        double result = 0.;
+#pragma omp parallel for reduction(+ : result)
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            result += static_cast<double>(xs[i]) * static_cast<double>(ys[i]);
+        }
+        return result;
+    }
+
+    template <class Scalar>
+    double squaredDistanceImpl(DeviceSpan<const Scalar> x, DeviceSpan<const Scalar> y) {
+        const auto *xs = data(x);
+        const auto *ys = data(y);
+        double result = 0.;
+#pragma omp parallel for reduction(+ : result)
+        for (omp_index i = 0; i < static_cast<omp_index>(x.size); ++i) {
+            const double difference = static_cast<double>(xs[i]) - static_cast<double>(ys[i]);
+            result += difference * difference;
+        }
+        return result;
+    }
+};
+
+} // namespace
+
+std::shared_ptr<Device> openHostDevice() {
+    static const auto device = std::make_shared<HostDevice>();
+    return device;
+}
+
+} // namespace NetworKit::GPU

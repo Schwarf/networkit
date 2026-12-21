@@ -18,10 +18,8 @@ struct PageRankRun {
     count iterations = 0;
 };
 
-// Each returns nothing if there is no GPU, or the graph does not fit in its memory. rows are the
-// rows of the matrix, see matrixRows.
-std::optional<PageRankRun> cudaPageRank(const Graph &G, const std::vector<uint32_t> &rows,
-                                        double damp, double tol, count maxIterations);
+// Returns nothing if there is no GPU, or the graph does not fit in its memory. rows are the rows
+// of the matrix, see matrixRows. Metal runs its own kernel until it has a GPU::Device.
 std::optional<PageRankRun> metalPageRank(const Graph &G, const std::vector<uint32_t> &rows,
                                          double damp, double tol, count maxIterations);
 
