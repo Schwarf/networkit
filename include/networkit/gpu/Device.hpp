@@ -3,6 +3,7 @@
 #define NETWORKIT_GPU_DEVICE_HPP_
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -39,6 +40,21 @@ struct DeviceCsr {
     DeviceSpan<const uint64_t> rowBegins;
     DeviceSpan<const uint32_t> columns;
     DeviceSpan<const Scalar> values;
+};
+
+/**
+ * @ingroup gpu
+ * The distance that bfs gives the nodes it does not reach.
+ */
+inline constexpr uint32_t unreachable = std::numeric_limits<uint32_t>::max();
+
+/**
+ * @ingroup gpu
+ * What a bfs reached.
+ */
+struct BfsResult {
+    count reached = 0; ///< The number of nodes reached, including the source.
+    count depth = 0;   ///< The largest distance of a reached node.
 };
 
 /**
@@ -138,6 +154,10 @@ public:
     virtual double dot(DeviceSpan<const double> x, DeviceSpan<const double> y) = 0;
     virtual double squaredDistance(DeviceSpan<const float> x, DeviceSpan<const float> y) = 0;
     virtual double squaredDistance(DeviceSpan<const double> x, DeviceSpan<const double> y) = 0;
+    // A BFS over rows nodes, where row u of rowBegins and columns lists the successors of u.
+    virtual BfsResult bfs(count rows, DeviceSpan<const uint64_t> rowBegins,
+                          DeviceSpan<const uint32_t> columns, uint32_t source,
+                          DeviceSpan<uint32_t> distances) = 0;
 };
 
 } // namespace NetworKit::GPU

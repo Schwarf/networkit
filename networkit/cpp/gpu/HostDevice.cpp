@@ -1,4 +1,5 @@
 // networkit-format
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -6,6 +7,7 @@
 #include <new>
 #include <omp.h>
 #include <string>
+#include <vector>
 
 #include <networkit/Globals.hpp>
 #include <networkit/gpu/Device.hpp>
@@ -168,6 +170,54 @@ public:
             result += difference * difference;
         }
         return result;
+    }
+
+    // Expands the frontier of each level in parallel. A node joins the next frontier of the thread
+    // that sets its distance first.
+    BfsResult bfs(count rows, DeviceSpan<const uint64_t> rowBegins,
+                  DeviceSpan<const uint32_t> columns, uint32_t source,
+                  DeviceSpan<uint32_t> distances) override {
+        const auto *begins = data(rowBegins);
+        const auto *successors = data(columns);
+        auto *distance = data(distances);
+#pragma omp parallel for
+        for (omp_index u = 0; u < static_cast<omp_index>(rows); ++u) {
+            distance[u] = unreachable;
+        }
+        distance[source] = 0;
+
+        BfsResult result{1, 0};
+        std::vector<uint32_t> frontier{source};
+        std::vector<uint32_t> nextFrontier;
+        for (uint32_t level = 1;; ++level) {
+            nextFrontier.clear();
+#pragma omp parallel
+            {
+                std::vector<uint32_t> reached;
+#pragma omp for schedule(guided) nowait
+                for (omp_index i = 0; i < static_cast<omp_index>(frontier.size()); ++i) {
+                    const uint32_t u = frontier[i];
+                    for (auto entry = begins[u]; entry < begins[u + 1]; ++entry) {
+                        const uint32_t v = successors[entry];
+                        std::atomic_ref<uint32_t> distanceOfV(distance[v]);
+                        uint32_t expected = unreachable;
+                        if (distanceOfV.load(std::memory_order_relaxed) == unreachable
+                            && distanceOfV.compare_exchange_strong(expected, level,
+                                                                   std::memory_order_relaxed)) {
+                            reached.push_back(v);
+                        }
+                    }
+                }
+#pragma omp critical
+                nextFrontier.insert(nextFrontier.end(), reached.begin(), reached.end());
+            }
+            if (nextFrontier.empty()) {
+                return result;
+            }
+            result.reached += nextFrontier.size();
+            result.depth = level;
+            frontier.swap(nextFrontier);
+        }
     }
 };
 

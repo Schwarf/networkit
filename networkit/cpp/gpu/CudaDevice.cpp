@@ -4,6 +4,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <networkit/Globals.hpp>
 #include <networkit/gpu/Device.hpp>
@@ -42,11 +43,17 @@ public:
         check(cudaGetDeviceProperties(&properties, 0), "cudaGetDeviceProperties");
         deviceName = properties.name;
         check(cudaMalloc(&reductionResult, sizeof(double)), "cudaMalloc");
+        check(cudaMalloc(&nextFrontierSize, sizeof(uint32_t)), "cudaMalloc");
     }
 
     // Static devices are destroyed after the CUDA runtime may have shut down, so errors are
     // ignored here.
-    ~CudaDevice() override { cudaFree(reductionResult); }
+    ~CudaDevice() override {
+        cudaFree(reductionResult);
+        cudaFree(nextFrontierSize);
+        cudaFree(frontier);
+        cudaFree(nextFrontier);
+    }
 
     GPUBackend backend() const override { return GPUBackend::CUDA; }
 
@@ -138,7 +145,46 @@ public:
         });
     }
 
+    // Expands one level per kernel, and reads the size of the next frontier after each.
+    BfsResult bfs(count rows, DeviceSpan<const uint64_t> rowBegins,
+                  DeviceSpan<const uint32_t> columns, uint32_t source,
+                  DeviceSpan<uint32_t> distances) override {
+        reserveFrontiers(rows);
+        CudaKernels::bfsStart(data(distances), rows, source, frontier);
+        BfsResult result{1, 0};
+        uint64_t frontierSize = 1;
+        for (uint32_t level = 1;; ++level) {
+            check(cudaMemsetAsync(nextFrontierSize, 0, sizeof(uint32_t)), "cudaMemsetAsync");
+            CudaKernels::bfsExpand(data(rowBegins), data(columns), frontier, frontierSize,
+                                   data(distances), level, nextFrontier, nextFrontierSize);
+            uint32_t reached = 0;
+            copyToHost(&reached, nextFrontierSize, sizeof(uint32_t));
+            if (reached == 0) {
+                return result;
+            }
+            result.reached += reached;
+            result.depth = level;
+            frontierSize = reached;
+            std::swap(frontier, nextFrontier);
+        }
+    }
+
 private:
+    // Grows the two frontiers of bfs to hold nodes nodes; they stay for later searches.
+    void reserveFrontiers(count nodes) {
+        if (nodes <= frontierCapacity) {
+            return;
+        }
+        release(frontier);
+        release(nextFrontier);
+        frontier = nullptr;
+        nextFrontier = nullptr;
+        frontierCapacity = 0;
+        frontier = static_cast<uint32_t *>(allocate(nodes * sizeof(uint32_t)));
+        nextFrontier = static_cast<uint32_t *>(allocate(nodes * sizeof(uint32_t)));
+        frontierCapacity = nodes;
+    }
+
     // Runs a reduction kernel, which adds to reductionResult, and returns the result.
     template <class Launch>
     double reduce(Launch &&launch) {
@@ -151,6 +197,10 @@ private:
 
     std::string deviceName;
     double *reductionResult = nullptr;
+    uint32_t *nextFrontierSize = nullptr;
+    uint32_t *frontier = nullptr;
+    uint32_t *nextFrontier = nullptr;
+    count frontierCapacity = 0;
 };
 
 bool hasCudaDevice() {

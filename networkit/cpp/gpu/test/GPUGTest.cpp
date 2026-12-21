@@ -1,7 +1,11 @@
 // networkit-format
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <random>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -11,6 +15,7 @@
 #include <networkit/gpu/GPUBackend.hpp>
 #include <networkit/gpu/GPUGraph.hpp>
 #include <networkit/gpu/Operations.hpp>
+#include <networkit/graph/BFS.hpp>
 #include <networkit/graph/Graph.hpp>
 
 namespace NetworKit {
@@ -39,6 +44,25 @@ template <class Scalar>
 GPU::DeviceBuffer<Scalar> buffer(const std::shared_ptr<GPU::Device> &device,
                                  const std::vector<Scalar> &values) {
     return GPU::DeviceBuffer<Scalar>(device, values);
+}
+
+// Copies an array of a DeviceCsr to the host.
+template <class T>
+std::vector<std::remove_const_t<T>> download(GPU::Device &device, GPU::DeviceSpan<T> array) {
+    std::vector<std::remove_const_t<T>> result(array.size);
+    if (array.size > 0) {
+        device.copyToHost(result.data(), array.handle, array.size * sizeof(T));
+    }
+    return result;
+}
+
+// The distances of a bfs from source over the out-edges of graph.
+template <class Scalar>
+std::pair<std::vector<uint32_t>, GPU::BfsResult> bfs(const GPU::GPUGraph<Scalar> &graph,
+                                                     node source) {
+    GPU::DeviceBuffer<uint32_t> distances(graph.device(), graph.numberOfNodes());
+    const auto result = GPU::bfs(graph.outEdges(), graph.indexOf(source), distances);
+    return {distances.download(), result};
 }
 
 // 0 -> 1 (weight 2), 0 -> 2 (weight 3), 2 -> 1 (weight 4), 3 -> 0 (weight 5), node 1 removed
@@ -176,9 +200,9 @@ TYPED_TEST(GPUOperationsGTest, testGraphWithRemovedNode) {
         EXPECT_TRUE(graph.isDirected());
         EXPECT_TRUE(graph.isWeighted());
         // In-edges: 0 <- 3, 2 <- 0, none for 3.
-        EXPECT_THAT(graph.rowBegins().download(), ElementsAre(0, 1, 2, 2));
-        EXPECT_THAT(graph.columns().download(), ElementsAre(2, 0));
-        EXPECT_THAT(graph.weights().download(), ElementsAre(5, 3));
+        EXPECT_THAT(download(*device, graph.inEdges().rowBegins), ElementsAre(0, 1, 2, 2));
+        EXPECT_THAT(download(*device, graph.inEdges().columns), ElementsAre(2, 0));
+        EXPECT_THAT(download(*device, graph.inEdges().values), ElementsAre(5, 3));
         EXPECT_THAT(graph.weightedOutDegrees().download(), ElementsAre(3, 0, 5));
 
         EXPECT_THAT(graph.toNodeValues(graph.weightedOutDegrees()), ElementsAre(3, 0, 0, 5));
@@ -199,9 +223,9 @@ TYPED_TEST(GPUOperationsGTest, testUndirectedUnweightedGraph) {
         SCOPED_TRACE(device->name());
         const GPU::GPUGraph<Scalar> graph(G, device);
         EXPECT_FALSE(graph.isWeighted());
-        EXPECT_THAT(graph.weights().download(), IsEmpty());
-        EXPECT_THAT(graph.rowBegins().download(), ElementsAre(0, 1, 3, 5));
-        EXPECT_THAT(graph.columns().download(), ElementsAre(1, 0, 2, 1, 2));
+        EXPECT_THAT(download(*device, graph.inEdges().values), IsEmpty());
+        EXPECT_THAT(download(*device, graph.inEdges().rowBegins), ElementsAre(0, 1, 3, 5));
+        EXPECT_THAT(download(*device, graph.inEdges().columns), ElementsAre(1, 0, 2, 1, 2));
 
         // The spmv of the in-edges sums the values of the neighbors.
         const auto x = buffer<Scalar>(device, {1, 10, 100});
@@ -217,8 +241,77 @@ TYPED_TEST(GPUOperationsGTest, testEmptyGraph) {
         SCOPED_TRACE(device->name());
         const GPU::GPUGraph<Scalar> graph(Graph(), device);
         EXPECT_EQ(graph.numberOfNodes(), 0);
-        EXPECT_THAT(graph.rowBegins().download(), ElementsAre(0));
-        EXPECT_THAT(graph.columns().download(), IsEmpty());
+        EXPECT_THAT(download(*device, graph.inEdges().rowBegins), ElementsAre(0));
+        EXPECT_THAT(download(*device, graph.inEdges().columns), IsEmpty());
+    }
+}
+
+TYPED_TEST(GPUOperationsGTest, testBfsUndirected) {
+    using Scalar = TypeParam;
+    constexpr uint32_t unreached = GPU::unreachable;
+    // A path 0 - 1 - 2 - 3, and node 4 alone.
+    Graph G(5);
+    G.addEdge(0, 1);
+    G.addEdge(1, 2);
+    G.addEdge(2, 3);
+    for (const auto &device : devices()) {
+        SCOPED_TRACE(device->name());
+        const GPU::GPUGraph<Scalar> graph(G, device);
+        EXPECT_TRUE(graph.hasOutEdges());
+
+        const auto [distances, result] = bfs(graph, 1);
+        EXPECT_THAT(distances, ElementsAre(1, 0, 1, 2, unreached));
+        EXPECT_EQ(result.reached, 4);
+        EXPECT_EQ(result.depth, 2);
+
+        const auto [alone, aloneResult] = bfs(graph, 4);
+        EXPECT_THAT(alone, ElementsAre(unreached, unreached, unreached, unreached, 0));
+        EXPECT_EQ(aloneResult.reached, 1);
+        EXPECT_EQ(aloneResult.depth, 0);
+    }
+}
+
+TYPED_TEST(GPUOperationsGTest, testBfsDirected) {
+    using Scalar = TypeParam;
+    constexpr uint32_t unreached = GPU::unreachable;
+    auto G = weightedDirectedGraph();
+    for (const auto &device : devices()) {
+        SCOPED_TRACE(device->name());
+        const GPU::GPUGraph<Scalar> graph(G, device, GPU::GPUGraphEdges::OUT);
+        // 3 -> 0 -> 1, 2: the search follows the edges, not their reverse.
+        const auto [distances, result] = bfs(graph, 3);
+        EXPECT_THAT(distances, ElementsAre(1, 2, 2, 0));
+        EXPECT_EQ(result.reached, 4);
+        EXPECT_EQ(result.depth, 2);
+        EXPECT_THAT(bfs(graph, 1).first, ElementsAre(unreached, 0, unreached, unreached));
+    }
+
+    // Without node 0, the device numbers the nodes 1, 2, 3 as 0, 1, 2.
+    G.removeNode(0);
+    for (const auto &device : devices()) {
+        SCOPED_TRACE(device->name());
+        const GPU::GPUGraph<Scalar> graph(G, device, GPU::GPUGraphEdges::OUT);
+        EXPECT_THAT(bfs(graph, 2).first, ElementsAre(1, 0, unreached));
+    }
+}
+
+TYPED_TEST(GPUOperationsGTest, testBfsHighDegree) {
+    using Scalar = TypeParam;
+    // A star with center 0 and leaves 1 to 100, more than a warp has lanes, and an edge 100 - 101.
+    Graph G(102);
+    for (node leaf = 1; leaf <= 100; ++leaf) {
+        G.addEdge(0, leaf);
+    }
+    G.addEdge(100, 101);
+    for (const auto &device : devices()) {
+        SCOPED_TRACE(device->name());
+        const GPU::GPUGraph<Scalar> graph(G, device);
+        const auto [distances, result] = bfs(graph, 1);
+        EXPECT_EQ(distances[0], 1);
+        EXPECT_THAT(std::vector<uint32_t>(distances.begin() + 2, distances.begin() + 101), Each(2));
+        EXPECT_EQ(distances[101], 3);
+        EXPECT_EQ(result.reached, 102);
+        EXPECT_EQ(result.depth, 3);
     }
 }
 
@@ -249,9 +342,9 @@ TYPED_TEST(GPUGraphTypesGTest, testWeightedDirectedGraphWithRemovedNode) {
         EXPECT_EQ(GPU::GPUGraph<double>::bytesNeeded(G), 4 * 8 + 3 * 8 + 2 * (4 + 8));
         const GPU::GPUGraph<double> graph(G, device);
         EXPECT_THAT(graph.nodes(), ElementsAre(0, 2, 3));
-        EXPECT_THAT(graph.rowBegins().download(), ElementsAre(0, 1, 2, 2));
-        EXPECT_THAT(graph.columns().download(), ElementsAre(2, 0));
-        EXPECT_THAT(graph.weights().download(), ElementsAre(5, 3));
+        EXPECT_THAT(download(*device, graph.inEdges().rowBegins), ElementsAre(0, 1, 2, 2));
+        EXPECT_THAT(download(*device, graph.inEdges().columns), ElementsAre(2, 0));
+        EXPECT_THAT(download(*device, graph.inEdges().values), ElementsAre(5, 3));
         EXPECT_THAT(graph.weightedOutDegrees().download(), ElementsAre(3, 0, 5));
         EXPECT_THAT(graph.toNodeValues(graph.weightedOutDegrees()), ElementsAre(3, 0, 0, 5));
     }
@@ -342,6 +435,84 @@ TEST_F(GPUGTest, testOperationsCheckArguments) {
 TEST_F(GPUGTest, testGraphNeedsDevice) {
     EXPECT_THAT([]() { GPU::GPUGraph<double>(Graph(1), nullptr); },
                 ThrowsMessage<std::invalid_argument>(HasSubstr("needs a device")));
+}
+
+TEST_F(GPUGTest, testBfsMatchesSequentialBfs) {
+    // Random graphs with many nodes per level, so that the frontiers span many blocks.
+    constexpr count n = 20'000;
+    std::mt19937_64 random(42);
+    std::uniform_int_distribution<node> randomNode(0, n - 1);
+    for (const bool directed : {false, true}) {
+        SCOPED_TRACE(directed ? "directed" : "undirected");
+        Graph G(n, false, directed);
+        for (count edge = 0; edge < 3 * n; ++edge) {
+            G.addEdge(randomNode(random), randomNode(random));
+        }
+        for (const auto &device : devices()) {
+            SCOPED_TRACE(device->name());
+            const GPU::GPUGraph<float> graph(G, device, GPU::GPUGraphEdges::OUT);
+            for (const node source : {node{0}, node{1234}, node{n - 1}}) {
+                std::vector<uint32_t> expected(n, GPU::unreachable);
+                count expectedReached = 0;
+                count expectedDepth = 0;
+                Traversal::BFSfrom(G, source, [&](node u, count distance) -> void {
+                    expected[u] = static_cast<uint32_t>(distance);
+                    ++expectedReached;
+                    expectedDepth = std::max(expectedDepth, distance);
+                });
+                const auto [distances, result] = bfs(graph, source);
+                EXPECT_EQ(distances, expected);
+                EXPECT_EQ(result.reached, expectedReached);
+                EXPECT_EQ(result.depth, expectedDepth);
+            }
+        }
+    }
+}
+
+TEST_F(GPUGTest, testBfsCheckArguments) {
+    const auto device = GPU::Device::open(GPUBackend::CPU);
+    const GPU::GPUGraph<double> graph(Graph(3), device);
+    GPU::DeviceBuffer<uint32_t> distances(device, 3);
+    EXPECT_THAT([&]() { GPU::bfs(graph.outEdges(), 3, distances); },
+                ThrowsMessage<std::invalid_argument>(
+                    HasSubstr("bfs: the source 3 is not a row of the matrix, which has 3 rows")));
+    GPU::DeviceBuffer<uint32_t> tooShort(device, 2);
+    EXPECT_THAT([&]() { GPU::bfs(graph.outEdges(), 0, tooShort); },
+                ThrowsMessage<std::invalid_argument>(
+                    HasSubstr("bfs: expected a buffer of 3 elements, got 2")));
+}
+
+TEST_F(GPUGTest, testGraphEdges) {
+    const auto device = GPU::Device::open(GPUBackend::CPU);
+    const auto G = weightedDirectedGraph();
+
+    const GPU::GPUGraph<double> in(G, device);
+    EXPECT_TRUE(in.hasInEdges());
+    EXPECT_FALSE(in.hasOutEdges());
+    EXPECT_THAT([&]() { in.outEdges(); },
+                ThrowsMessage<std::runtime_error>(HasSubstr("GPUGraph::outEdges: the graph was "
+                                                            "copied without these edges")));
+
+    const GPU::GPUGraph<double> out(G, device, GPU::GPUGraphEdges::OUT);
+    EXPECT_FALSE(out.hasInEdges());
+    EXPECT_THAT([&]() { out.inEdges(); },
+                ThrowsMessage<std::runtime_error>(HasSubstr("GPUGraph::inEdges")));
+    // Out-edges: 0 -> 1, 2; 2 -> 1; 3 -> 0.
+    EXPECT_THAT(download(*device, out.outEdges().rowBegins), ElementsAre(0, 2, 2, 3, 4));
+    EXPECT_THAT(download(*device, out.outEdges().columns), ElementsAre(1, 2, 1, 0));
+    EXPECT_THAT(download(*device, out.outEdges().values), ElementsAre(2, 3, 4, 5));
+    EXPECT_EQ(out.numberOfEntries(), 4);
+
+    const GPU::GPUGraph<double> both(G, device, GPU::GPUGraphEdges::IN_AND_OUT);
+    EXPECT_THAT(download(*device, both.inEdges().columns), ElementsAre(3, 0, 2, 0));
+    EXPECT_THAT(download(*device, both.outEdges().columns), ElementsAre(1, 2, 1, 0));
+    EXPECT_EQ(GPU::GPUGraph<double>::bytesNeeded(G, GPU::GPUGraphEdges::IN_AND_OUT),
+              2 * GPU::GPUGraph<double>::bytesNeeded(G) - 4 * sizeof(double));
+
+    // An undirected graph has both, whatever the constructor asks for.
+    const GPU::GPUGraph<double> undirected(Graph(2), device, GPU::GPUGraphEdges::OUT);
+    EXPECT_TRUE(undirected.hasInEdges());
+    EXPECT_TRUE(undirected.hasOutEdges());
 }
 
 } // namespace NetworKit

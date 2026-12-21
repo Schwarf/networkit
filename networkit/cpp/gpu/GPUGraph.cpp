@@ -32,6 +32,11 @@ void checkNumberOfNodes(count numberOfNodes) {
     }
 }
 
+void throwMissingEdges(const char *method) {
+    throw std::runtime_error(std::string("GPUGraph::") + method
+                             + ": the graph was copied without these edges, see GPUGraphEdges");
+}
+
 } // namespace GPUGraphDetails
 
 template <class Scalar>

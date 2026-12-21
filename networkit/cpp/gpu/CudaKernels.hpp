@@ -38,6 +38,17 @@ void dot(const Scalar *x, const Scalar *y, uint64_t n, double *result);
 template <class Scalar>
 void squaredDistance(const Scalar *x, const Scalar *y, uint64_t n, double *result);
 
+// Starts a BFS: sets each of the n distances to unreachable, the one of source to 0, and
+// frontier[0] to source.
+void bfsStart(uint32_t *distances, uint64_t n, uint32_t source, uint32_t *frontier);
+
+// Expands a BFS by one level: gives each unreached successor of the frontierSize nodes of frontier
+// the distance level, appends it to nextFrontier, and adds 1 to *nextFrontierSize, which the
+// caller sets to 0 first.
+void bfsExpand(const uint64_t *rowBegins, const uint32_t *columns, const uint32_t *frontier,
+               uint64_t frontierSize, uint32_t *distances, uint32_t level, uint32_t *nextFrontier,
+               uint32_t *nextFrontierSize);
+
 } // namespace NetworKit::GPU::CudaKernels
 
 #endif // NETWORKIT_GPU_CUDA_KERNELS_HPP_

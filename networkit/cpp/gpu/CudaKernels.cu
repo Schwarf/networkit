@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +18,7 @@ constexpr unsigned warpsPerBlock = threadsPerBlock / threadsPerWarp;
 constexpr unsigned fullWarp = 0xffffffff;
 // Enough blocks to fill any current GPU; the kernels loop over the rest of the elements.
 constexpr uint64_t maxBlocks = 4096;
+constexpr uint32_t unreachable = std::numeric_limits<uint32_t>::max();
 
 unsigned blocksFor(uint64_t n) {
     return static_cast<unsigned>(
@@ -168,6 +170,56 @@ __global__ void squaredDistanceKernel(const Scalar *x, const Scalar *y, uint64_t
     addBlockSum(value, result);
 }
 
+__global__ void bfsStartKernel(uint32_t *distances, uint64_t n, uint32_t source,
+                               uint32_t *frontier) {
+    for (uint64_t u = firstIndex(); u < n; u += stride()) {
+        distances[u] = u == source ? 0 : unreachable;
+    }
+    if (firstIndex() == 0) {
+        frontier[0] = source;
+    }
+}
+
+// A warp per frontier node: its lanes read the successors together, and claim the unreached ones
+// with atomicCAS. The warp appends the nodes it claims with one atomicAdd. The loops run the same
+// number of times for all lanes of a warp, because the ballot and the shuffle need all of them.
+__global__ void bfsExpandKernel(const uint64_t *rowBegins, const uint32_t *columns,
+                                const uint32_t *frontier, uint64_t frontierSize,
+                                uint32_t *distances, uint32_t level, uint32_t *nextFrontier,
+                                uint32_t *nextFrontierSize) {
+    const uint64_t warp = firstIndex() / threadsPerWarp;
+    const uint64_t warps = stride() / threadsPerWarp;
+    const unsigned lane = threadIdx.x % threadsPerWarp;
+    const unsigned lanesBefore = (1U << lane) - 1;
+
+    for (uint64_t i = warp; i < frontierSize; i += warps) {
+        const uint32_t u = frontier[i];
+        const uint64_t end = rowBegins[u + 1];
+        for (uint64_t first = rowBegins[u]; first < end; first += threadsPerWarp) {
+            const uint64_t entry = first + lane;
+            uint32_t v = 0;
+            bool claimed = false;
+            if (entry < end) {
+                v = columns[entry];
+                claimed = distances[v] == unreachable
+                          && atomicCAS(&distances[v], unreachable, level) == unreachable;
+            }
+            const unsigned claims = __ballot_sync(fullWarp, claimed);
+            if (claims == 0) {
+                continue;
+            }
+            uint32_t position = 0;
+            if (lane == 0) {
+                position = atomicAdd(nextFrontierSize, static_cast<uint32_t>(__popc(claims)));
+            }
+            position = __shfl_sync(fullWarp, position, 0);
+            if (claimed) {
+                nextFrontier[position + __popc(claims & lanesBefore)] = v;
+            }
+        }
+    }
+}
+
 } // namespace
 
 template <class Scalar>
@@ -234,6 +286,20 @@ void dot(const Scalar *x, const Scalar *y, uint64_t n, double *result) {
 template <class Scalar>
 void squaredDistance(const Scalar *x, const Scalar *y, uint64_t n, double *result) {
     squaredDistanceKernel<<<blocksFor(n), threadsPerBlock>>>(x, y, n, result);
+    checkLaunch();
+}
+
+void bfsStart(uint32_t *distances, uint64_t n, uint32_t source, uint32_t *frontier) {
+    bfsStartKernel<<<blocksFor(n), threadsPerBlock>>>(distances, n, source, frontier);
+    checkLaunch();
+}
+
+void bfsExpand(const uint64_t *rowBegins, const uint32_t *columns, const uint32_t *frontier,
+               uint64_t frontierSize, uint32_t *distances, uint32_t level, uint32_t *nextFrontier,
+               uint32_t *nextFrontierSize) {
+    bfsExpandKernel<<<blocksFor(frontierSize * threadsPerWarp), threadsPerBlock>>>(
+        rowBegins, columns, frontier, frontierSize, distances, level, nextFrontier,
+        nextFrontierSize);
     checkLaunch();
 }
 
