@@ -222,6 +222,41 @@ TYPED_TEST(GPUOperationsGTest, testEmptyGraph) {
     }
 }
 
+template <class GraphT>
+class GPUGraphTypesGTest : public testing::Test {};
+
+using GraphTypes = testing::Types<Graph, AdjListGraph<uint32_t, float>, AdjListGraph<int, int>,
+                                  AdjListGraph<uint16_t, double>>;
+TYPED_TEST_SUITE(GPUGraphTypesGTest, GraphTypes, );
+
+static_assert(GPU::GPUGraphInput<Graph>);
+static_assert(!GPU::GPUGraphInput<std::vector<node>>);
+
+TYPED_TEST(GPUGraphTypesGTest, testWeightedDirectedGraphWithRemovedNode) {
+    using GraphT = TypeParam;
+    using NodeT = typename GraphT::NodeT;
+    using EdgeWeightT = typename GraphT::EdgeWeightT;
+    // The graph of weightedDirectedGraph(), with node 1 removed.
+    GraphT G(4, true, true);
+    G.addEdge(NodeT{0}, NodeT{1}, EdgeWeightT{2});
+    G.addEdge(NodeT{0}, NodeT{2}, EdgeWeightT{3});
+    G.addEdge(NodeT{2}, NodeT{1}, EdgeWeightT{4});
+    G.addEdge(NodeT{3}, NodeT{0}, EdgeWeightT{5});
+    G.removeNode(NodeT{1});
+    for (const auto &device : devices()) {
+        SCOPED_TRACE(device->name());
+        // 4 row begins, 3 out-degrees, 2 columns and 2 weights.
+        EXPECT_EQ(GPU::GPUGraph<double>::bytesNeeded(G), 4 * 8 + 3 * 8 + 2 * (4 + 8));
+        const GPU::GPUGraph<double> graph(G, device);
+        EXPECT_THAT(graph.nodes(), ElementsAre(0, 2, 3));
+        EXPECT_THAT(graph.rowBegins().download(), ElementsAre(0, 1, 2, 2));
+        EXPECT_THAT(graph.columns().download(), ElementsAre(2, 0));
+        EXPECT_THAT(graph.weights().download(), ElementsAre(5, 3));
+        EXPECT_THAT(graph.weightedOutDegrees().download(), ElementsAre(3, 0, 5));
+        EXPECT_THAT(graph.toNodeValues(graph.weightedOutDegrees()), ElementsAre(3, 0, 0, 5));
+    }
+}
+
 class GPUGTest : public testing::Test {};
 
 TEST_F(GPUGTest, testOpenCpu) {

@@ -24,14 +24,14 @@ namespace NetworKit::GPU {
 
 namespace OperationsDetails {
 
-template <class... Buffers>
-Device &commonDevice(const char *operation, count size, const Buffers &...buffers) {
-    Device *device = nullptr;
-    for (const auto &[buffer, bufferSize] : {std::pair{buffers.owner().get(), buffers.size()}...}) {
+template <class... BufferTypes>
+Device &commonDevice(const char *operation, count size, const BufferTypes &...owningDevice) {
+    Device *expectedDevice = nullptr;
+    for (const auto &[buffer, bufferSize] : {std::pair{owningDevice.owner().get(), owningDevice.size()}...}) {
         if (buffer == nullptr) {
             throw std::invalid_argument(std::string(operation) + ": a buffer is on no device");
         }
-        if (device != nullptr && buffer != device) {
+        if (expectedDevice != nullptr && buffer != expectedDevice) {
             throw std::invalid_argument(std::string(operation)
                                         + ": the buffers are on different devices");
         }
@@ -40,9 +40,9 @@ Device &commonDevice(const char *operation, count size, const Buffers &...buffer
                                         + std::to_string(size) + " elements, got "
                                         + std::to_string(bufferSize));
         }
-        device = buffer;
+        expectedDevice = buffer;
     }
-    return *device;
+    return *expectedDevice;
 }
 
 } // namespace OperationsDetails

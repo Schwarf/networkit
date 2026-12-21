@@ -2,19 +2,49 @@
 #ifndef NETWORKIT_GPU_GPU_GRAPH_HPP_
 #define NETWORKIT_GPU_GPU_GRAPH_HPP_
 
+#include <concepts>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <networkit/Globals.hpp>
 #include <networkit/gpu/Device.hpp>
 #include <networkit/gpu/DeviceBuffer.hpp>
-#include <networkit/graph/Graph.hpp>
 
 namespace NetworKit::GPU {
+
+/**
+ * @ingroup gpu
+ * A graph that GPUGraph can copy: an AdjListGraph of any node and edge weight type, such as Graph.
+ */
+template <class GraphT>
+concept GPUGraphInput = requires(const GraphT &G, typename GraphT::NodeT u) {
+    typename GraphT::EdgeWeightT;
+    { G.isDirected() } -> std::convertible_to<bool>;
+    { G.isWeighted() } -> std::convertible_to<bool>;
+    { G.numberOfNodes() } -> std::convertible_to<count>;
+    { G.numberOfEdges() } -> std::convertible_to<count>;
+    { G.upperNodeIdBound() } -> std::convertible_to<count>;
+    { G.degreeIn(u) } -> std::convertible_to<count>;
+    { G.weightedDegree(u) } -> std::convertible_to<double>;
+    G.forNodes([](typename GraphT::NodeT) -> void {});
+    G.forInEdgesOf(u, [](typename GraphT::NodeT, typename GraphT::NodeT,
+                         typename GraphT::EdgeWeightT) -> void {});
+};
+
+namespace GPUGraphDetails {
+
+// Throws if device is nullptr, or if it lacks double support and needsDouble is set.
+std::shared_ptr<Device> checkedDevice(std::shared_ptr<Device> device, bool needsDouble);
+
+// Throws if the device cannot number numberOfNodes nodes with 32 bits.
+void checkNumberOfNodes(count numberOfNodes);
+
+} // namespace GPUGraphDetails
 
 /**
  * @ingroup gpu
@@ -26,7 +56,8 @@ namespace NetworKit::GPU {
  * In an undirected graph, these are the neighbors. It also holds the weighted out-degree of each
  * node, and the edge weights if the graph is weighted.
  *
- * The copy does not follow later changes of the graph.
+ * The copy does not follow later changes of the graph. The edge weights are converted to
+ * @a Scalar, so integral weights above 2^24 (float) or 2^53 (double) lose precision.
  *
  * @tparam Scalar The type of the weights on the device: float, or double if the device supports
  * it.
@@ -40,13 +71,15 @@ public:
     /**
      * Copies @a G to @a device.
      *
+     * @tparam GraphT The type of the graph, such as Graph or AdjListGraph<uint32_t, float>.
      * @param[in] G The graph.
      * @param[in] device The device.
      * @throws std::invalid_argument if @a device is nullptr, if @a Scalar is double and the device
      * does not support it, or if @a G has 2^32 nodes or more.
      * @throws std::runtime_error if the device has not enough memory.
      */
-    GPUGraph(const Graph &G, std::shared_ptr<Device> device);
+    template <GPUGraphInput GraphT>
+    GPUGraph(const GraphT &G, std::shared_ptr<Device> device);
 
     /**
      * Returns how many bytes a copy of @a G takes on a device.
@@ -54,7 +87,14 @@ public:
      * @param[in] G The graph.
      * @return The number of bytes.
      */
-    static count bytesNeeded(const Graph &G);
+    template <GPUGraphInput GraphT>
+    static count bytesNeeded(const GraphT &G) {
+        const count n = G.numberOfNodes();
+        const count entries = G.isDirected() ? G.numberOfEdges() : 2 * G.numberOfEdges();
+        // An upper bound: an undirected self-loop takes one entry, not two.
+        return (n + 1) * sizeof(uint64_t) + n * sizeof(Scalar)
+               + entries * (sizeof(uint32_t) + (G.isWeighted() ? sizeof(Scalar) : 0));
+    }
 
     /**
      * Returns the number of nodes.
@@ -148,6 +188,53 @@ private:
     DeviceBuffer<Scalar> weightBuffer;
     DeviceBuffer<Scalar> outDegreeBuffer;
 };
+
+template <class Scalar>
+template <GPUGraphInput GraphT>
+GPUGraph<Scalar>::GPUGraph(const GraphT &G, std::shared_ptr<Device> device)
+    : directed(G.isDirected()) {
+    using NodeT = typename GraphT::NodeT;
+    using EdgeWeightT = typename GraphT::EdgeWeightT;
+    device = GPUGraphDetails::checkedDevice(std::move(device), std::is_same_v<Scalar, double>);
+    GPUGraphDetails::checkNumberOfNodes(G.numberOfNodes());
+
+    // Numbers the nodes in the order of their ids.
+    nodeIds.reserve(G.numberOfNodes());
+    indices.assign(static_cast<count>(G.upperNodeIdBound()), none);
+    G.forNodes([&](NodeT u) -> void {
+        indices[static_cast<node>(u)] = nodeIds.size();
+        nodeIds.push_back(static_cast<node>(u));
+    });
+    const count n = nodeIds.size();
+
+    std::vector<uint64_t> rowBegins(n + 1, 0);
+    for (index i = 0; i < n; ++i) {
+        rowBegins[i + 1] = rowBegins[i] + G.degreeIn(static_cast<NodeT>(nodeIds[i]));
+    }
+    const count entries = rowBegins[n];
+
+    std::vector<uint32_t> columns(entries);
+    std::vector<Scalar> weights(G.isWeighted() ? entries : 0);
+    std::vector<Scalar> outDegrees(n);
+#pragma omp parallel for schedule(guided)
+    for (omp_index i = 0; i < static_cast<omp_index>(n); ++i) {
+        const auto u = static_cast<NodeT>(nodeIds[i]);
+        outDegrees[i] = static_cast<Scalar>(G.weightedDegree(u));
+        auto entry = rowBegins[i];
+        G.forInEdgesOf(u, [&](NodeT, NodeT v, EdgeWeightT weight) -> void {
+            columns[entry] = static_cast<uint32_t>(indices[static_cast<node>(v)]);
+            if (!weights.empty()) {
+                weights[entry] = static_cast<Scalar>(weight);
+            }
+            ++entry;
+        });
+    }
+
+    rowBeginBuffer = DeviceBuffer<uint64_t>(device, rowBegins);
+    columnBuffer = DeviceBuffer<uint32_t>(device, columns);
+    weightBuffer = DeviceBuffer<Scalar>(device, weights);
+    outDegreeBuffer = DeviceBuffer<Scalar>(device, outDegrees);
+}
 
 extern template class GPUGraph<float>;
 extern template class GPUGraph<double>;
