@@ -12,6 +12,7 @@ API-breaking changes are extracted and filtered by using [ABI-compliance checker
   - `Dinic::run()` throws `std::invalid_argument` if a capacity is infinite or NaN. Before, it accepted such capacities.
   - `Dinic` counts the capacity of each parallel edge. Before, it saw only one of the parallel edges between two nodes.
   - `SuccessiveShortestPathMinCostFlow::run()` ignores edges with capacity 0 when it looks for a negative-cost cycle. Before, it threw `std::runtime_error` for a negative-cost cycle that no flow can use.
+  - `SuccessiveShortestPathMinCostFlow::run()` routes each supply to the nearest demand node in the residual network instead of the reachable demand node with the smallest id. The total cost is the same, but the flow on the edges can differ if several flows have the minimum cost.
 
 - Community
   - `kCoreCommunityDetection` runs on all nodes with core number at least `k`. Before, it left out the nodes with a core number above the number of distinct core numbers, so it returned a partition of only a part of the k-core or raised `RuntimeError` for a `k` that has a core.

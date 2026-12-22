@@ -46,12 +46,11 @@ public:
      *
      * \details
      * This method implements the classic Successive Shortest Path (SSP) algorithm:
-     *  - Initializes node potentials using Bellman–Ford on the edges with positive
-     *    capacity to reweight edges
-     *    (ensuring non-negative reduced costs).
+     *  - Initializes node potentials using Bellman–Ford on the arcs with positive capacity
+     *    to reweight edges (ensuring non-negative reduced costs).
      *  - Iteratively selects a supply node with positive imbalance.
-     *  - Runs Dijkstra on the residual network (with reduced costs) to find
-     *    the cheapest augmenting path to a reachable demand node.
+     *  - Runs Dijkstra on the residual network (with reduced costs) until it reaches
+     *    the nearest demand node.
      *  - Augments as much flow as possible along that path (bounded by supply,
      *    demand, and residual capacities).
      *  - Updates node potentials and node imbalances.
@@ -59,6 +58,11 @@ public:
      * The process continues until all supplies are pushed to demands.
      * At the end, the edge attribute \c FLOW contains the computed flow on
      * each edge, and \c getTotalCost() can be used to retrieve the total cost.
+     *
+     * Each augmentation takes O(m' log m') time, where m' is the number of residual arcs that
+     * Dijkstra scans before it reaches the nearest demand node. Bellman-Ford takes O(n m) time
+     * in the worst case. The residual network needs O(n + m) additional space, where n is
+     * G.upperNodeIdBound() and m is G.numberOfEdges().
      *
      * \throws std::runtime_error if:
      *  - a negative-cost cycle of edges with positive capacity exists,
@@ -102,23 +106,56 @@ private:
 
         auto operator<=>(const NodeWithCost &) const = default;
     };
-    std::vector<cost> computeNodePotentials(count nodeIdBound,
-                                            const Graph::EdgeDoubleAttribute &capacities) const;
-    void updateNodePotentials(std::span<cost> nodePotential, std::span<const cost> distances,
-                              node target) const;
-    void dijkstraOnResidualGraph(node start, std::span<const cost> nodePotential,
-                                 std::span<cost> distances, std::span<node> parentNode,
-                                 std::span<edgeid> parentEdge, std::span<int> parentDirection,
-                                 const Graph::EdgeDoubleAttribute &capacities) const;
+    void initializeResidualNetwork();
+    std::vector<cost> computeNodePotentials() const;
+    // Runs Dijkstra with reduced costs from start until it settles a node with demand, and returns
+    // that node, or none if no node with demand is reachable.
+    node dijkstraToNearestDemand(node start, std::span<const cost> nodePotential);
+    // Shifts the potentials by the distances of the last Dijkstra run, capped at the distance of
+    // target. Nodes that Dijkstra did not settle keep their potential.
+    void updateNodePotentials(std::span<cost> nodePotential, node target) const;
+    // Pushes as much flow as possible along the shortest path from start to target and returns it.
+    double augment(node start, node target);
+    void writeFlows();
+
     const Graph *graph;
     const std::string capacityAttributeName;
     const std::string supplyAttributeName;
+    // Copy of the input graph that holds the FLOW attribute returned by getFlow(). The residual
+    // network itself is stored in the CSR arrays below.
     Graph residualGraph;
     static constexpr const char *FLOW = "flow";
     Graph::EdgeDoubleAttribute flows;
     cost totalCost;
+
+    // Residual network in CSR format. Each edge (u, v) with cost c of the input graph contributes
+    // the arc u -> v with cost c and its capacity, and the arc v -> u with cost -c and capacity 0;
+    // arc a and reverseArc[a] are the two arcs of the same edge. The arcs leaving u are
+    // arcBegin[u], ..., arcBegin[u + 1] - 1.
+    std::vector<index> arcBegin;
+    std::vector<node> arcHead;
+    std::vector<index> reverseArc;
+    std::vector<cost> arcCost;
+    std::vector<double> residualCapacity;
+    // The arc u -> v of each edge (u, v), by edge id.
+    std::vector<index> forwardArcOfEdge;
+
+    // Remaining supply (positive) or demand (negative) of each node.
+    std::vector<double> imbalance;
+    // An imbalance with an absolute value up to this tolerance counts as zero.
+    double imbalanceTolerance{};
+
+    // State of the last Dijkstra run. distances is infinite for every node not in reachedNodes.
+    std::vector<cost> distances;
+    std::vector<index> parentArc;
+    std::vector<node> reachedNodes;
+    std::vector<node> settledNodes;
+
     static constexpr cost infiniteCosts = std::numeric_limits<cost>::infinity();
-    static constexpr double epsilon = 1e-12;
+    // An arc whose residual capacity falls to this fraction of the capacity of its edge or below
+    // is saturated. An imbalance that falls to this fraction of the largest supply or below is
+    // zero.
+    static constexpr double RELATIVE_TOLERANCE = 1e-12;
 };
 
 } // namespace NetworKit

@@ -4,65 +4,62 @@
  *  Authors: Andreas Scharf (andreas.b.scharf@gmail.com)
  *
  */
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <networkit/auxiliary/Random.hpp>
 #include <networkit/flow/SuccessiveShortestPath.hpp>
 #include <networkit/graph/Graph.hpp>
 
 namespace NetworKit {
-// Matches a residual graph whose usable arcs have non-negative reduced costs.
-MATCHER_P3(HasNonNegativeReducedCosts, potentials, capacities, flows,
-           "has non-negative reduced costs on all residual arcs") {
-    bool feasible = true;
-    const auto checkArc = [&](node from, node to, double reducedCost) -> void {
-        if (reducedCost < 0.0) {
-            *result_listener << "\n  arc " << from << " -> " << to << " has reduced cost "
-                             << reducedCost;
-            feasible = false;
-        }
-    };
-    arg.forEdges([&](node u, node v, edgeweight cost, edgeid eid) -> void {
-        if (capacities.get(eid) > flows.get(eid)) {
-            checkArc(u, v, cost + potentials[u] - potentials[v]);
-        }
-        if (flows.get(eid) > 0) {
-            checkArc(v, u, -cost + potentials[v] - potentials[u]);
-        }
-    });
-    return feasible;
-}
+
+using ::testing::Each;
+using ::testing::Ge;
 
 class SuccessiveShortestPathGTest : public ::testing::Test {
 protected:
     const std::string capacityName = "capacity";
     const std::string supplyName = "supply";
 
+    // Reduced costs of all arcs of the residual network of solver that have residual capacity.
+    static std::vector<double> residualReducedCosts(const SuccessiveShortestPathMinCostFlow &solver,
+                                                    const std::vector<double> &potentials) {
+        std::vector<double> reducedCosts;
+        for (node u = 0; u + 1 < solver.arcBegin.size(); ++u) {
+            for (index a = solver.arcBegin[u]; a < solver.arcBegin[u + 1]; ++a) {
+                if (solver.residualCapacity[a] > 0.0) {
+                    reducedCosts.push_back(solver.arcCost[a] + potentials[u]
+                                           - potentials[solver.arcHead[a]]);
+                }
+            }
+        }
+        return reducedCosts;
+    }
+
     void checkPotentialUpdate(SuccessiveShortestPathMinCostFlow &solver) {
-        auto &G = solver.residualGraph;
-        solver.flows = G.getEdgeDoubleAttribute(solver.FLOW);
-        const auto capacities = G.getEdgeDoubleAttribute(capacityName);
-        auto potentials = solver.computeNodePotentials(G.upperNodeIdBound(), capacities);
-        std::vector<double> distances(G.upperNodeIdBound());
-        std::vector<node> parentNode(G.upperNodeIdBound());
-        std::vector<edgeid> parentEdge(G.upperNodeIdBound());
-        std::vector<int> parentDirection(G.upperNodeIdBound());
-        solver.dijkstraOnResidualGraph(0, potentials, distances, parentNode, parentEdge,
-                                       parentDirection, capacities);
+        solver.initializeResidualNetwork();
+        auto potentials = solver.computeNodePotentials();
+        // No node has a demand, so Dijkstra settles every reachable node.
+        ASSERT_EQ(solver.dijkstraToNearestDemand(0, potentials), none);
+        const auto &distances = solver.distances;
         ASSERT_TRUE(std::isinf(distances[1]));
         ASSERT_GT(distances[3], distances[2]);
 
-        EXPECT_THAT(G, HasNonNegativeReducedCosts(potentials, capacities, solver.flows));
-        solver.updateNodePotentials(potentials, distances, 2);
-        EXPECT_THAT(G, HasNonNegativeReducedCosts(potentials, capacities, solver.flows));
+        EXPECT_THAT(residualReducedCosts(solver, potentials), Each(Ge(0.0)));
+        solver.updateNodePotentials(potentials, 2);
+        EXPECT_THAT(residualReducedCosts(solver, potentials), Each(Ge(0.0)));
         // Augment along the shortest path: its new reverse residual arc must
         // also have a non-negative reduced cost.
-        ASSERT_EQ(parentNode[2], node{0});
-        solver.flows.set(parentEdge[2], 1.0);
-        EXPECT_THAT(G, HasNonNegativeReducedCosts(potentials, capacities, solver.flows));
+        const index arc = solver.parentArc[2];
+        ASSERT_EQ(solver.arcHead[solver.reverseArc[arc]], node{0});
+        solver.residualCapacity[arc] -= 1.0;
+        solver.residualCapacity[solver.reverseArc[arc]] += 1.0;
+        EXPECT_THAT(residualReducedCosts(solver, potentials), Each(Ge(0.0)));
     }
 
     template <typename CapacityAttr>
@@ -82,6 +79,39 @@ protected:
             imbalance[v] -= f; // incoming flow
         });
         G.forNodes([&](node u) { EXPECT_DOUBLE_EQ(imbalance[u], supply.get(u)); });
+    }
+
+    // A feasible flow has minimum cost if and only if its residual network has no cycle of
+    // negative cost. Checks both with Floyd-Warshall, so G must be small.
+    void checkOptimality(Graph &G, auto flow) {
+        checkFlowConservation(G, flow);
+        const auto capacities = G.getEdgeDoubleAttribute(capacityName);
+        const count n = G.upperNodeIdBound();
+        constexpr double infinity = std::numeric_limits<double>::infinity();
+        std::vector<std::vector<double>> distance(n, std::vector<double>(n, infinity));
+        const auto addArc = [&](node u, node v, double cost) {
+            distance[u][v] = std::min(distance[u][v], cost);
+        };
+        G.forEdges([&](node u, node v, edgeweight cost, edgeid eid) {
+            EXPECT_GE(flow.get(eid), 0.0);
+            EXPECT_LE(flow.get(eid), capacities.get(eid));
+            if (flow.get(eid) < capacities.get(eid)) {
+                addArc(u, v, cost);
+            }
+            if (flow.get(eid) > 0.0) {
+                addArc(v, u, -cost);
+            }
+        });
+        for (node k = 0; k < n; ++k) {
+            for (node i = 0; i < n; ++i) {
+                for (node j = 0; j < n; ++j) {
+                    distance[i][j] = std::min(distance[i][j], distance[i][k] + distance[k][j]);
+                }
+            }
+        }
+        for (node u = 0; u < n; ++u) {
+            EXPECT_GE(distance[u][u], -1e-9) << "negative residual cycle through node " << u;
+        }
     }
 };
 
@@ -851,5 +881,48 @@ TEST_F(SuccessiveShortestPathGTest, testIgnoresNegativeCycleWithoutCapacity) {
     EXPECT_DOUBLE_EQ(flow.get(G.edgeId(0, 1)), 1.0);
     EXPECT_DOUBLE_EQ(flow.get(G.edgeId(1, 0)), 0.0);
 }
+
+TEST_F(SuccessiveShortestPathGTest, testRandomGraphsHaveNoNegativeResidualCycle) {
+    Aux::Random::setSeed(42, false);
+    for (int iteration = 0; iteration < 50; ++iteration) {
+        const count n = 3 + Aux::Random::index(15);
+        Graph G(n, /*weighted=*/true, /*directed=*/true);
+        G.indexEdges();
+        auto capacities = G.attachEdgeDoubleAttribute(capacityName);
+        auto supply = G.attachNodeDoubleAttribute(supplyName);
+        G.forNodes([&](node u) { supply.set(u, 0.0); });
+
+        // A cycle through all nodes with large capacity and high cost keeps every instance
+        // feasible.
+        for (node u = 0; u < n; ++u) {
+            G.addEdge(u, (u + 1) % n, 100.0);
+            capacities.set(G.upperEdgeIdBound() - 1, 1000.0);
+        }
+        // Random edges, also antiparallel ones. Without NDEBUG, the attributes of a second
+        // parallel edge throw, so the test adds none.
+        const count extraEdges = Aux::Random::index(4 * n);
+        for (count i = 0; i < extraEdges; ++i) {
+            const node u = Aux::Random::index(n);
+            const node v = Aux::Random::index(n);
+            if (u == v || G.hasEdge(u, v))
+                continue;
+            G.addEdge(u, v, static_cast<double>(Aux::Random::integer(20)));
+            capacities.set(G.upperEdgeIdBound() - 1, static_cast<double>(Aux::Random::integer(5)));
+        }
+        // Moves random units of supply from one node to another.
+        for (count i = 0; i < n; ++i) {
+            const node u = Aux::Random::index(n);
+            const node v = Aux::Random::index(n);
+            const double amount = static_cast<double>(Aux::Random::integer(1, 4));
+            supply.set(u, supply.get(u) + amount);
+            supply.set(v, supply.get(v) - amount);
+        }
+
+        SuccessiveShortestPathMinCostFlow solver(G, capacityName, supplyName);
+        solver.run();
+        checkOptimality(G, solver.getFlow());
+    }
+}
+
 
 } // namespace NetworKit

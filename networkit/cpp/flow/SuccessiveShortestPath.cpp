@@ -6,6 +6,9 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <stdexcept>
 
 #include "tlx/container/d_ary_heap.hpp"
 
@@ -68,34 +71,85 @@ SuccessiveShortestPathMinCostFlow::SuccessiveShortestPathMinCostFlow(const Graph
     }
 }
 
+void SuccessiveShortestPathMinCostFlow::initializeResidualNetwork() {
+    const count n = residualGraph.upperNodeIdBound();
+    const auto capacities = residualGraph.getEdgeDoubleAttribute(capacityAttributeName);
+    const auto supply = residualGraph.getNodeDoubleAttribute(supplyAttributeName);
+
+    // Count the arcs leaving each node: one per out-edge and one per in-edge (the reverse arc).
+    arcBegin.assign(n + 1, 0);
+    residualGraph.forEdges([&](node u, node v) {
+        ++arcBegin[u + 1];
+        ++arcBegin[v + 1];
+    });
+    std::partial_sum(arcBegin.begin(), arcBegin.end(), arcBegin.begin());
+
+    const count numArcs = arcBegin[n];
+    arcHead.resize(numArcs);
+    reverseArc.resize(numArcs);
+    arcCost.resize(numArcs);
+    residualCapacity.resize(numArcs);
+    forwardArcOfEdge.resize(residualGraph.upperEdgeIdBound());
+
+    // Antiparallel and parallel edges each get their own pair of arcs.
+    std::vector<index> nextArc(arcBegin.begin(), arcBegin.end() - 1);
+    residualGraph.forEdges([&](node u, node v, cost edgeCost, edgeid eid) {
+        const index forward = nextArc[u]++;
+        const index backward = nextArc[v]++;
+        arcHead[forward] = v;
+        arcHead[backward] = u;
+        arcCost[forward] = edgeCost;
+        arcCost[backward] = -edgeCost;
+        residualCapacity[forward] = capacities.get(eid);
+        residualCapacity[backward] = 0.0;
+        reverseArc[forward] = backward;
+        reverseArc[backward] = forward;
+        forwardArcOfEdge[eid] = forward;
+    });
+
+    imbalance.assign(n, 0.0);
+    double largestSupply = 0.0;
+    residualGraph.forNodes([&](node u) {
+        imbalance[u] = supply.get(u);
+        largestSupply = std::max(largestSupply, std::abs(imbalance[u]));
+    });
+    imbalanceTolerance = RELATIVE_TOLERANCE * largestSupply;
+
+    distances.assign(n, infiniteCosts);
+    parentArc.assign(n, none);
+    reachedNodes.clear();
+    settledNodes.clear();
+}
+
 std::vector<SuccessiveShortestPathMinCostFlow::cost>
-SuccessiveShortestPathMinCostFlow::computeNodePotentials(
-    count nodeIdBound, const Graph::EdgeDoubleAttribute &capacities) const {
-    // Apply Bellman-Ford to compute node potentials/distances (dealing with negative
-    // weights/costs). An edge without capacity is not part of the residual network, so it does not
-    // count.
-    std::vector<cost> nodePotential(nodeIdBound, 0.0);
+SuccessiveShortestPathMinCostFlow::computeNodePotentials() const {
+    const count n = arcBegin.size() - 1;
+    // Apply Bellman-Ford from a virtual source with a zero-cost arc to every node to compute node
+    // potentials (dealing with negative costs). Only arcs with positive residual capacity count.
+    std::vector<cost> nodePotential(n, 0.0);
+    const auto relaxAll = [&](auto &&onImprovement) {
+        for (node u = 0; u < n; ++u) {
+            for (index a = arcBegin[u]; a < arcBegin[u + 1]; ++a) {
+                const node v = arcHead[a];
+                if (residualCapacity[a] > 0.0 && nodePotential[u] + arcCost[a] < nodePotential[v]) {
+                    onImprovement(v, nodePotential[u] + arcCost[a]);
+                }
+            }
+        }
+    };
+
     for (count i = 1; i < residualGraph.numberOfNodes(); ++i) {
         bool updated = false;
-        residualGraph.forEdges([&](node u, node v, cost cost, edgeid eid) {
-            if (capacities.get(eid) > epsilon && nodePotential[u] + cost < nodePotential[v]) {
-                updated = true;
-                nodePotential[v] = nodePotential[u] + cost;
-            }
+        relaxAll([&](node v, cost distance) {
+            nodePotential[v] = distance;
+            updated = true;
         });
         if (!updated)
             break;
     }
 
-    // negative cycle detection
-    // A sequential loop, because threads that write one plain bool race.
     bool negativeCycleDetected = false;
-    residualGraph.forEdges([&](node u, node v, cost cost, edgeid eid) {
-        if (capacities.get(eid) > epsilon && nodePotential[u] + cost < nodePotential[v]) {
-            negativeCycleDetected = true;
-        }
-    });
-
+    relaxAll([&](node, cost) { negativeCycleDetected = true; });
     if (negativeCycleDetected) {
         throw std::runtime_error(
             "SuccessiveShortestPathMinCostFlow: negative-cost cycle in residual graph");
@@ -103,141 +157,133 @@ SuccessiveShortestPathMinCostFlow::computeNodePotentials(
     return nodePotential;
 }
 
-void SuccessiveShortestPathMinCostFlow::dijkstraOnResidualGraph(
-    node start, std::span<const cost> nodePotential, std::span<cost> distances,
-    std::span<node> parentNode, std::span<edgeid> parentEdge, std::span<int> parentDirection,
-    const Graph::EdgeDoubleAttribute &capacities) const {
+node SuccessiveShortestPathMinCostFlow::dijkstraToNearestDemand(
+    node start, std::span<const cost> nodePotential) {
+
+    // Reset only the nodes that the last run reached.
+    for (const node u : reachedNodes) {
+        distances[u] = infiniteCosts;
+    }
+    reachedNodes.clear();
+    settledNodes.clear();
 
     tlx::d_ary_heap<NodeWithCost, 2> minHeap;
-
-    std::ranges::fill(distances, infiniteCosts);
     distances[start] = 0;
-    minHeap.clear();
+    reachedNodes.push_back(start);
     minHeap.push({0, start});
     do {
-        const cost distance = minHeap.top().distance;
-        const node u = minHeap.top().u;
+        const auto [distance, u] = minHeap.top();
         minHeap.pop();
         if (distance > distances[u])
             continue;
 
-        // — forward residual arcs u->v
-        residualGraph.forEdgesOf(u, [&](node, node v, cost cost, edgeid eid) {
-            const double residualCapacity = capacities.get(eid) - flows.get(eid);
-            if (residualCapacity <= epsilon)
-                return;
-            // The potentials make the reduced costs non-negative up to rounding errors. Clamping
-            // them at zero keeps the distance of a settled node final.
-            const double correctedCost = std::max(0.0, cost + nodePotential[u] - nodePotential[v]);
-            if (distances[v] > distances[u] + correctedCost) {
-                distances[v] = distances[u] + correctedCost;
-                parentNode[v] = u;
-                parentEdge[v] = eid;
-                parentDirection[v] = +1;
-                minHeap.push({distances[v], v});
-            }
-        });
+        settledNodes.push_back(u);
+        if (imbalance[u] < -imbalanceTolerance) {
+            return u;
+        }
 
-        // — backward residual arcs v->u
-        residualGraph.forInEdgesOf(u, [&](node, node v, cost cost, edgeid eid) {
-            double residualFlow = flows.get(eid);
-            if (residualFlow <= epsilon)
-                return;
+        for (index a = arcBegin[u]; a < arcBegin[u + 1]; ++a) {
+            if (residualCapacity[a] <= 0.0)
+                continue;
+            const node v = arcHead[a];
             // The potentials make the reduced costs non-negative up to rounding errors. Clamping
             // them at zero keeps the distance of a settled node final.
-            const double correctedCost = std::max(0.0, -cost + nodePotential[u] - nodePotential[v]);
-            if (distances[v] > distances[u] + correctedCost) {
-                distances[v] = distances[u] + correctedCost;
-                parentNode[v] = u;
-                parentEdge[v] = eid;
-                parentDirection[v] = -1;
-                minHeap.push({distances[v], v});
+            const cost reducedCost =
+                std::max(0.0, arcCost[a] + nodePotential[u] - nodePotential[v]);
+            const cost newDistance = distance + reducedCost;
+            if (newDistance < distances[v]) {
+                if (distances[v] == infiniteCosts) {
+                    reachedNodes.push_back(v);
+                }
+                distances[v] = newDistance;
+                parentArc[v] = a;
+                minHeap.push({newDistance, v});
             }
-        });
+        }
     } while (!minHeap.empty());
+
+    return none;
 }
 
 void SuccessiveShortestPathMinCostFlow::updateNodePotentials(std::span<cost> nodePotential,
-                                                             std::span<const cost> distances,
                                                              node target) const {
-    // Capping every distance at the target's distance preserves feasibility,
-    // including arcs from nodes that this supply cannot reach.
-    residualGraph.parallelForNodes(
-        [&](node u) { nodePotential[u] += std::min(distances[u], distances[target]); });
+    // Adding min(distance, distance of target) to every potential keeps the reduced costs
+    // non-negative, including arcs from nodes that this supply cannot reach. Subtracting the
+    // distance of target from every potential leaves all reduced costs unchanged, so only the
+    // settled nodes, whose distances are at most the distance of target, need an update.
+    const cost targetDistance = distances[target];
+    for (const node u : settledNodes) {
+        nodePotential[u] += std::min(distances[u], targetDistance) - targetDistance;
+    }
+}
+
+double SuccessiveShortestPathMinCostFlow::augment(node start, node target) {
+    const auto tail = [&](index a) { return arcHead[reverseArc[a]]; };
+
+    double bottleneck = std::min(imbalance[start], -imbalance[target]);
+    for (node v = target; v != start; v = tail(parentArc[v])) {
+        bottleneck = std::min(bottleneck, residualCapacity[parentArc[v]]);
+    }
+
+    for (node v = target; v != start; v = tail(parentArc[v])) {
+        const index a = parentArc[v];
+        const index reverse = reverseArc[a];
+        // The residual capacities of the two arcs of an edge add up to the capacity of the edge.
+        const double capacity = residualCapacity[a] + residualCapacity[reverse];
+        residualCapacity[a] -= bottleneck;
+        residualCapacity[reverse] += bottleneck;
+        // A remainder within the rounding error of the capacity of the edge saturates the arc.
+        if (residualCapacity[a] <= RELATIVE_TOLERANCE * capacity) {
+            residualCapacity[a] = 0.0;
+            residualCapacity[reverse] = capacity;
+        }
+    }
+
+    imbalance[start] -= bottleneck;
+    imbalance[target] += bottleneck;
+    for (const node u : {start, target}) {
+        if (std::abs(imbalance[u]) <= imbalanceTolerance) {
+            imbalance[u] = 0.0;
+        }
+    }
+    return bottleneck;
+}
+
+void SuccessiveShortestPathMinCostFlow::writeFlows() {
+    // The residual capacity of the reverse arc of an edge is the flow on the edge.
+    residualGraph.forEdges([&](node, node, edgeid eid) {
+        flows.set(eid, residualCapacity[reverseArc[forwardArcOfEdge[eid]]]);
+    });
 }
 
 void SuccessiveShortestPathMinCostFlow::run() {
-    // The vectors are indexed by node id, which can exceed the number of nodes if nodes were
-    // removed.
-    const count nodeIdBound = residualGraph.upperNodeIdBound();
-
-    const auto capacities = residualGraph.getEdgeDoubleAttribute(capacityAttributeName);
     flows = residualGraph.getEdgeDoubleAttribute(FLOW);
-    auto supply = residualGraph.getNodeDoubleAttribute(supplyAttributeName);
+    initializeResidualNetwork();
+    std::vector<cost> nodePotential = computeNodePotentials();
 
-    std::vector<cost> nodePotential = computeNodePotentials(nodeIdBound, capacities);
+    // Supplies only decrease, and a node with demand never gets a supply, so the nodes with supply
+    // are processed in order.
+    std::vector<node> supplyNodes;
+    residualGraph.forNodes([&](node u) {
+        if (imbalance[u] > imbalanceTolerance) {
+            supplyNodes.push_back(u);
+        }
+    });
 
-    // Prepare Dijkstra data structures
-    std::vector<cost> distances(nodeIdBound);
-    std::vector<node> parentNode(nodeIdBound);
-    std::vector<edgeid> parentEdge(nodeIdBound);
-    std::vector<int> parentDirection(nodeIdBound);
-
-    // Main successive‐shortest‐path loop
-    do {
-        // (a) find a (new) supply node start with non-zero supply-value
-        node start = none;
-        for (const node u : residualGraph.nodeRange()) {
-            if (supply[u] > epsilon) {
-                start = u;
-                break;
+    for (const node start : supplyNodes) {
+        while (imbalance[start] > imbalanceTolerance) {
+            const node target = dijkstraToNearestDemand(start, nodePotential);
+            if (target == none) {
+                throw std::runtime_error(
+                    "SuccessiveShortestPathMinCostFlow: unable to satisfy all supplies/demands");
             }
+            // Keep reduced costs non-negative when the next supply changes.
+            updateNodePotentials(nodePotential, target);
+            augment(start, target);
         }
-        if (start == none)
-            break;
+    }
 
-        // (b) Dijkstra on residual network from start node
-        dijkstraOnResidualGraph(start, nodePotential, distances, parentNode, parentEdge,
-                                parentDirection, capacities);
-
-        // (c) pick a demand node target reachable from start
-        node target = none;
-        for (const node u : residualGraph.nodeRange()) {
-            if (supply.get(u) < -epsilon && distances[u] < infiniteCosts) {
-                target = u;
-                break;
-            }
-        }
-
-        if (target == none) {
-            throw std::runtime_error(
-                "SuccessiveShortestPathMinCostFlow: unable to satisfy all supplies/demands");
-        }
-
-        // (d) keep reduced costs non-negative when the next supply changes.
-        updateNodePotentials(nodePotential, distances, target);
-
-        // (e) compute bottleneck-flow = min(b[s], -b[t], min residual capacity on path)
-        double bottleneckFlow = std::min(supply.get(start), -supply.get(target));
-        for (node v = target; v != start; v = parentNode[v]) {
-            const edgeid e = parentEdge[v];
-            const double residualCapacity =
-                (parentDirection[v] > 0) ? (capacities.get(e) - flows.get(e)) : flows.get(e);
-            bottleneckFlow = std::min(bottleneckFlow, residualCapacity);
-        }
-
-        // (f) augment flow along the path
-        for (node v = target; v != start; v = parentNode[v]) {
-            const edgeid e = parentEdge[v];
-            const double old = flows.get(e);
-            flows.set(e, old + (parentDirection[v] > 0 ? +bottleneckFlow : -bottleneckFlow));
-        }
-
-        // (g) update imbalances
-        supply.set(start, supply.get(start) - bottleneckFlow);
-        supply.set(target, supply.get(target) + bottleneckFlow);
-    } while (true);
-
+    writeFlows();
     totalCost = residualGraph.parallelSumForEdges(
         [&](node /*u*/, node /*v*/, cost c, edgeid eid) -> cost { return flows.get(eid) * c; });
     hasRun = true;
