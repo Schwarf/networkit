@@ -13,6 +13,7 @@ API-breaking changes are extracted and filtered by using [ABI-compliance checker
 
 - Flow
   - `SuccessiveShortestPathMinCostFlow::run()` ignores edges with capacity 0 when it looks for a negative-cost cycle. Before, it threw `std::runtime_error` for a negative-cost cycle that no flow can use.
+  - `SuccessiveShortestPathMinCostFlow::run()` routes each supply to the nearest demand node in the residual network instead of the reachable demand node with the smallest id. The total cost is the same, but the flow on the edges can differ if several flows have the minimum cost.
 
 ## Changes in NetworKit 11.0
 
