@@ -73,8 +73,6 @@ SuccessiveShortestPathMinCostFlow::SuccessiveShortestPathMinCostFlow(const Graph
 
 void SuccessiveShortestPathMinCostFlow::initializeResidualNetwork() {
     const count n = residualGraph.upperNodeIdBound();
-    const auto capacities = residualGraph.getEdgeDoubleAttribute(capacityAttributeName);
-    const auto supply = residualGraph.getNodeDoubleAttribute(supplyAttributeName);
 
     // Count the arcs leaving each node: one per out-edge and one per in-edge (the reverse arc).
     arcBegin.assign(n + 1, 0);
@@ -89,7 +87,7 @@ void SuccessiveShortestPathMinCostFlow::initializeResidualNetwork() {
     reverseArc.resize(numArcs);
     arcCost.resize(numArcs);
     residualCapacity.resize(numArcs);
-    forwardArcOfEdge.resize(residualGraph.upperEdgeIdBound());
+    forwardArcOfEdge.assign(residualGraph.upperEdgeIdBound(), none);
 
     // Antiparallel and parallel edges each get their own pair of arcs.
     std::vector<index> nextArc(arcBegin.begin(), arcBegin.end() - 1);
@@ -100,19 +98,30 @@ void SuccessiveShortestPathMinCostFlow::initializeResidualNetwork() {
         arcHead[backward] = u;
         arcCost[forward] = edgeCost;
         arcCost[backward] = -edgeCost;
-        residualCapacity[forward] = capacities.get(eid);
+        residualCapacity[forward] = 0.0;
         residualCapacity[backward] = 0.0;
         reverseArc[forward] = backward;
         reverseArc[backward] = forward;
         forwardArcOfEdge[eid] = forward;
     });
 
+    // Each get() of an attribute locks its storage, so the capacities and supplies are read by
+    // iterating over the attributes. The constructor checked that every edge has a capacity.
+    for (const auto &[eid, capacity] :
+         residualGraph.getEdgeDoubleAttribute(capacityAttributeName)) {
+        if (eid < forwardArcOfEdge.size() && forwardArcOfEdge[eid] != none) {
+            residualCapacity[forwardArcOfEdge[eid]] = capacity;
+        }
+    }
+
     imbalance.assign(n, 0.0);
     double largestSupply = 0.0;
-    residualGraph.forNodes([&](node u) {
-        imbalance[u] = supply.get(u);
-        largestSupply = std::max(largestSupply, std::abs(imbalance[u]));
-    });
+    for (const auto &[u, supply] : residualGraph.getNodeDoubleAttribute(supplyAttributeName)) {
+        if (u < n && residualGraph.hasNode(u)) {
+            imbalance[u] = supply;
+            largestSupply = std::max(largestSupply, std::abs(supply));
+        }
+    }
     imbalanceTolerance = RELATIVE_TOLERANCE * largestSupply;
 
     distances.assign(n, infiniteCosts);
@@ -167,7 +176,10 @@ node SuccessiveShortestPathMinCostFlow::dijkstraToNearestDemand(
     reachedNodes.clear();
     settledNodes.clear();
 
-    tlx::d_ary_heap<NodeWithCost, 2> minHeap;
+    tlx::d_ary_heap<NodeWithCost, 4> minHeap;
+    // Smallest tentative distance of a node with demand. Dijkstra returns before it settles a node
+    // with a larger distance, so such nodes are not pushed.
+    cost demandBound = infiniteCosts;
     distances[start] = 0;
     reachedNodes.push_back(start);
     minHeap.push({0, start});
@@ -191,7 +203,10 @@ node SuccessiveShortestPathMinCostFlow::dijkstraToNearestDemand(
             const cost reducedCost =
                 std::max(0.0, arcCost[a] + nodePotential[u] - nodePotential[v]);
             const cost newDistance = distance + reducedCost;
-            if (newDistance < distances[v]) {
+            if (newDistance < distances[v] && newDistance <= demandBound) {
+                if (imbalance[v] < -imbalanceTolerance) {
+                    demandBound = newDistance;
+                }
                 if (distances[v] == infiniteCosts) {
                     reachedNodes.push_back(v);
                 }
@@ -250,9 +265,16 @@ double SuccessiveShortestPathMinCostFlow::augment(node start, node target) {
 }
 
 void SuccessiveShortestPathMinCostFlow::writeFlows() {
-    // The residual capacity of the reverse arc of an edge is the flow on the edge.
-    residualGraph.forEdges([&](node, node, edgeid eid) {
-        flows.set(eid, residualCapacity[reverseArc[forwardArcOfEdge[eid]]]);
+    // The residual capacity of the reverse arc of an edge is the flow on the edge. The constructor
+    // sets the flow of every edge to 0, and each run computes the same flow, so only edges with
+    // flow need a write.
+    totalCost = 0.0;
+    residualGraph.forEdges([&](node, node, cost edgeCost, edgeid eid) {
+        const double flow = residualCapacity[reverseArc[forwardArcOfEdge[eid]]];
+        if (flow != 0.0) {
+            flows.set(eid, flow);
+            totalCost += flow * edgeCost;
+        }
     });
 }
 
@@ -284,8 +306,6 @@ void SuccessiveShortestPathMinCostFlow::run() {
     }
 
     writeFlows();
-    totalCost = residualGraph.parallelSumForEdges(
-        [&](node /*u*/, node /*v*/, cost c, edgeid eid) -> cost { return flows.get(eid) * c; });
     hasRun = true;
 }
 
